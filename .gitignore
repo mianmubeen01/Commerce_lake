@@ -1,0 +1,29 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Generated data (the generator script is committed, the output is not)
+data/raw/*
+!data/raw/.gitkeep
+
+# dbt
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+
+# Frontend
+frontend/node_modules/
+frontend/.next/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
