@@ -9,6 +9,7 @@ dependencies = [
     "sqlalchemy==2.1.8",
     "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.2",
+    "faker==40.54.0",
 ]
 
 [project.optional-dependencies]

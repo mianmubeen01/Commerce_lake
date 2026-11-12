@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql test lint
+.PHONY: help env up down reset logs ps health psql data test lint
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -27,6 +27,9 @@ health:          ## Call the API health check
 
 psql:            ## Open a SQL shell in the main database
 	docker compose exec postgres sh -c 'psql -U $$POSTGRES_USER -d $$POSTGRES_DB'
+
+data:            ## Generate synthetic source data into data/source/csv
+	docker compose exec api python -m commercelake.generator --out data/source/csv
 
 test:            ## Run tests
 	pytest -q
