@@ -5,6 +5,7 @@ with a fake one (FastAPI "dependency override").
 """
 
 from fastapi.testclient import TestClient
+
 from commercelake.api.main import app
 from commercelake.core.db import get_session
 

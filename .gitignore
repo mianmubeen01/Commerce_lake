@@ -13,6 +13,7 @@ __pycache__/
 # Generated data (the generator script is committed, the output is not)
 data/raw/*
 !data/raw/.gitkeep
+data/source/
 
 # dbt
 dbt/target/
