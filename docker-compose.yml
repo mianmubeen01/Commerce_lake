@@ -36,10 +36,14 @@ services:
       postgres:
         condition: service_healthy
 
-  # Our own backend (FastAPI).
+  # Our own backend (FastAPI). Applies database migrations first, then starts.
   api:
     build: .
-    command: uvicorn commercelake.api.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app/src
+    image: commercelake-app
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn commercelake.api.main:app --host 0.0.0.0 --port 8000
+             --reload --reload-dir /app/src"
     env_file: .env
     environment:
       # Inside Docker, the database host is the service name "postgres", not localhost.
@@ -49,11 +53,23 @@ services:
     ports:
       - "${API_PORT:-8000}:8000"
     volumes:
-      - ./src:/app/src        # live code reload while developing
-      - ./data:/app/data      # raw files land here
+      - ./src:/app/src       
+      - ./migrations:/app/migrations
+      - ./data:/app/data      
     depends_on:
       postgres:
         condition: service_healthy
+
+  mock-shop-api:
+    build: .
+    image: commercelake-app
+    command: uvicorn commercelake.mock_api.main:app_from_env --factory --host 0.0.0.0 --port 8001
+    environment:
+      SHOP_API_KEY: ${SHOP_API_KEY}
+      MOCK_API_FAILURE_RATE: ${MOCK_API_FAILURE_RATE:-0}
+      MOCK_API_DOWN: ${MOCK_API_DOWN:-false}
+    ports:
+      - "${MOCK_API_PORT:-8001}:8001"
 
   # Metabase: business dashboards, reads from the warehouse schema.
   metabase:
