@@ -1,0 +1,85 @@
+"""Shared test setup.
+
+Integration tests use a SEPARATE database, "<your db>_test", on the same
+Postgres server (make up). It is created and migrated automatically, and
+emptied before every test, so your real data is never touched.
+If Postgres is not reachable, integration tests are skipped (not failed).
+"""
+
+from __future__ import annotations
+
+import argparse
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+
+from commercelake.core.config import get_settings
+from commercelake.core.datasets import DATASETS
+from commercelake.generator.__main__ import main as generate_files
+
+
+def _test_db_url() -> str:
+    url = make_url(get_settings().database_url)
+    return url.set(database=f"{url.database}_test").render_as_string(hide_password=False)
+
+
+@pytest.fixture(scope="session")
+def engine():
+    test_url = _test_db_url()
+    server_url = make_url(test_url).set(database="postgres")
+    try:
+        admin = create_engine(server_url, isolation_level="AUTOCOMMIT")
+        with admin.connect() as conn:
+            name = make_url(test_url).database
+            exists = conn.scalar(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": name})
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{name}"'))
+        admin.dispose()
+    except Exception as exc:  # no database running -> skip, don't fail
+        pytest.skip(f"PostgreSQL not reachable ({type(exc).__name__}); run `make up` first")
+
+    cfg = Config("alembic.ini")
+    cfg.cmd_opts = argparse.Namespace(x=[f"db_url={test_url}"])
+    command.upgrade(cfg, "head")
+
+    eng = create_engine(test_url)
+    yield eng
+    eng.dispose()
+
+
+@pytest.fixture
+def db(engine):
+    """Empty all CommerceLake tables before each integration test."""
+    raw = ", ".join(f"raw.{name}" for name in DATASETS)
+    with engine.begin() as conn:
+        conn.execute(text(
+            f"TRUNCATE {raw}, meta.checkpoints, meta.pipeline_runs, meta.sources "
+            "RESTART IDENTITY CASCADE"))
+    return engine
+
+
+@pytest.fixture(scope="session")
+def source_files(tmp_path_factory):
+    """A small generated dataset (with bad rows) shared by all tests."""
+    out = tmp_path_factory.mktemp("source_csv")
+    generate_files(["--out", str(out), "--orders", "300", "--customers", "150",
+                    "--products", "60"])
+    return out
+
+
+@pytest.fixture
+def shop_key(monkeypatch):
+    key = "test-shop-key-123456"
+    monkeypatch.setenv("SHOP_API_KEY", key)
+    return key
+
+
+def pytest_collection_modifyitems(items):
+    """Any test that uses the database is automatically marked 'integration',
+    so `pytest -m "not integration"` runs only the fast tests."""
+    for item in items:
+        if "engine" in getattr(item, "fixturenames", ()):
+            item.add_marker(pytest.mark.integration)

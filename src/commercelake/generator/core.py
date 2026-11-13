@@ -221,6 +221,7 @@ def _orders(config, rng, customers, products, start, end):
                 "product_id": product["product_id"],
                 "quantity": qty,
                 "unit_price": product["price"],
+                "created_at": iso(ordered_at),
             })
             gross += product["price"] * qty
 

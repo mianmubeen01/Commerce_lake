@@ -1,38 +1,58 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data test lint
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest runs test test-unit lint
 
-help:            ## Show this help
+help:            
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
 
-env:             ## Create .env from .env.example (only if .env does not exist)
+env:            
 	@test -f .env || cp .env.example .env && echo ".env ready"
 
-up: env          ## Build and start all services
+up: env         
 	docker compose up -d --build
 
-down:            ## Stop all services (data is kept)
+down:            
 	docker compose down
 
-reset:           ## Stop everything AND delete all data (fresh start)
+reset:          
 	docker compose down -v
 
-logs:            ## Follow logs of all services
+logs:          
 	docker compose logs -f
 
-ps:              ## Show running services
+ps:             
 	docker compose ps
 
-health:          ## Call the API health check
+health:         
 	@curl -s localhost:8000/health; echo
 
-psql:            ## Open a SQL shell in the main database
+psql:           
 	docker compose exec postgres sh -c 'psql -U $$POSTGRES_USER -d $$POSTGRES_DB'
 
-data:            ## Generate synthetic source data into data/source/csv
+data:           
 	docker compose exec api python -m commercelake.generator --out data/source/csv
 
-test:            ## Run tests
+migrate:         
+	docker compose exec api alembic upgrade head
+
+sources:        
+	-docker compose exec api python -m commercelake.cli sources add shop_csv --type csv \
+		--config '{"path": "data/source/csv"}'
+	-docker compose exec api python -m commercelake.cli sources add shop_api --type api \
+		--config '{"base_url": "http://mock-shop-api:8001", "api_key_env": "SHOP_API_KEY"}'
+	docker compose exec api python -m commercelake.cli sources test shop_csv
+	docker compose exec api python -m commercelake.cli sources test shop_api
+
+ingest:         
+	docker compose exec api python -m commercelake.cli ingest $(or $(SOURCE),shop_csv)
+
+runs:            
+	docker compose exec api python -m commercelake.cli runs
+
+test:            
 	pytest -q
 
-lint:            ## Check code style
+test-unit:       
+	pytest -q -m "not integration"
+
+lint:           
 	ruff check src tests

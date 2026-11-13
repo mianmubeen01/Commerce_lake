@@ -4,12 +4,16 @@ version = "0.1.0"
 description = "E-commerce data engineering platform (portfolio project)"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi==0.162.5",
+    # fastapi is held below 0.151 because prefect 3.9.x requires fastapi<0.151.
+    "fastapi==0.150.0",
     "uvicorn[standard]==0.54.0",
     "sqlalchemy==2.1.8",
     "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.2",
     "faker==40.54.0",
+    "alembic==1.20.1",
+    "httpx==0.28.1",
+    "prefect==3.9.2",
 ]
 
 [project.optional-dependencies]
@@ -36,3 +40,6 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "integration: needs a running PostgreSQL (make up). Skipped if not reachable.",
+]
