@@ -24,6 +24,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -116,6 +117,72 @@ class Checkpoint(Base):
     run_id: Mapped[int | None] = mapped_column(ForeignKey("meta.pipeline_runs.id"))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ValidationRun(Base):
+    """One validation of one ingestion run (UC-05/UC-06)."""
+
+    __tablename__ = "validation_runs"
+    __table_args__ = (
+        CheckConstraint(f"status IN {RUN_STATUSES}", name="status"),
+        Index("ix_validation_runs_ingest_run", "ingest_run_id"),
+        {"schema": "meta"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    ingest_run_id: Mapped[int] = mapped_column(ForeignKey("meta.pipeline_runs.id"))
+    source_id: Mapped[int] = mapped_column(ForeignKey("meta.sources.id"))
+    dataset: Mapped[str] = mapped_column(String(50))
+    status: Mapped[str] = mapped_column(String(20), server_default="running")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rows_checked: Mapped[int] = mapped_column(Integer, server_default="0")
+    rows_valid: Mapped[int] = mapped_column(Integer, server_default="0")
+    rows_quarantined: Mapped[int] = mapped_column(Integer, server_default="0")
+    error_type: Mapped[str | None] = mapped_column(String(100))
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class QualityResult(Base):
+    """How many records each rule checked and how many failed, per validation run."""
+
+    __tablename__ = "quality_results"
+    __table_args__ = {"schema": "meta"}
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    validation_run_id: Mapped[int] = mapped_column(
+        ForeignKey("meta.validation_runs.id", ondelete="CASCADE"), index=True)
+    rule: Mapped[str] = mapped_column(String(100))
+    field: Mapped[str] = mapped_column(String(100))
+    checked: Mapped[int] = mapped_column(Integer)
+    failed: Mapped[int] = mapped_column(Integer)
+
+
+class QuarantineRecord(Base):
+    """A raw record that failed validation, with every reason. Raw itself is untouched."""
+
+    __tablename__ = "records"
+    __table_args__ = (
+        # One quarantine entry per raw row (re-validating replaces it).
+        UniqueConstraint("dataset", "raw_id", name="uq_records_dataset_raw_id"),
+        Index("ix_quarantine_records_dataset_ingest_run", "dataset", "ingest_run_id"),
+        {"schema": "quarantine"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    validation_run_id: Mapped[int] = mapped_column(ForeignKey("meta.validation_runs.id"))
+    ingest_run_id: Mapped[int] = mapped_column(ForeignKey("meta.pipeline_runs.id"))
+    source_id: Mapped[int] = mapped_column(ForeignKey("meta.sources.id"))
+    dataset: Mapped[str] = mapped_column(String(50))
+    raw_id: Mapped[int] = mapped_column(BigInteger)   
+    record_key: Mapped[str | None] = mapped_column(String(200))
+    source_location: Mapped[str | None] = mapped_column(Text)
+    source_position: Mapped[int | None] = mapped_column(Integer)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    issues: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    quarantined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
 
 
 def _raw_table(dataset: str) -> Table:

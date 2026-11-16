@@ -4,8 +4,8 @@ An e-commerce data engineering platform (portfolio project). It brings in shop d
 (orders, customers, products, payments), checks and cleans it, stores it in a
 warehouse, and shows it on dashboards.
 
-> Status: **Step 3 – ingestion.** Sources can be registered and tested, and all datasets
-> can be loaded from CSV or the mock API into the raw layer, with every run recorded.
+> Status: **Step 4 – validation.** Data is ingested into raw, every record is checked,
+> and bad records go to quarantine with the reasons. A quality report is kept per run.
 
 ## What runs
 
@@ -27,9 +27,11 @@ make up                   # build and start everything
 make health               # -> {"status":"ok","database":"ok"}
 make data                 # create the fake shop data
 make sources              # register + test the CSV and API sources
-make ingest               # load all datasets from CSV into raw (via Prefect)
+make ingest               # load all datasets from CSV into raw + validate (via Prefect)
 make ingest SOURCE=shop_api
 make runs                 # see what happened
+make quality              # data quality per validation run
+make quarantine DATASET=orders   # the bad records and why
 ```
 
 **Upgrading an existing `.env`:** copy the new `SHOP_API_KEY` / `MOCK_API_*` lines from
@@ -106,8 +108,11 @@ CLI (inside the api container: `docker compose exec api python -m commercelake.c
 ```
 sources add NAME --type csv|api --config '{...}'
 sources list | sources test NAME
-ingest SOURCE [--dataset orders ...] [--no-prefect]
+ingest SOURCE [--dataset orders ...] [--no-prefect] [--skip-validation]
+validate SOURCE [--dataset orders ...] [--run RUN_ID]
 runs [--limit 20]
+quality [--run VALIDATION_ID]
+quarantine [--dataset orders] [--limit 20]
 ```
 
 **Try a failure:** turn the mock API "off", ingest, turn it on, ingest again:
@@ -119,6 +124,31 @@ curl -X POST -H "X-API-Key: $SHOP_API_KEY" "localhost:8001/_admin/outage?down=fa
 docker compose exec api python -m commercelake.cli ingest shop_api --dataset orders
 make runs
 ```
+
+## Validation (Step 4)
+
+```
+raw.<dataset> ──► rules (validation/rules.py) ──► valid      (raw row + successful validation)
+                                              └─► quarantine.records  (raw_id + payload + issues)
+                                                  meta.quality_results (checked/failed per rule)
+```
+
+- **Rules are data:** one contract per dataset in `validation/rules.py` (required, type,
+  allowed values, min amounts, timestamps, references to parent datasets).
+- **4 kinds of checks:** field checks, duplicates (first copy wins), references
+  (e.g. `orders.customer_id` must be a valid customer), and an alarm: more than 10% bad
+  records marks the validation run `failed`.
+- **Every problem is listed**, with the bad value, so a record can be fixed in one go.
+- **Raw is never changed.** A raw row is *valid* when its ingestion run has a successful
+  validation and the row is not in quarantine (`is_valid_clause()` in
+  `pipelines/validate.py`).
+- **Parents first:** products and customers are validated before orders, orders before
+  items/payments/refunds. `make ingest` does this order for you.
+- Re-validating (`make validate`, e.g. after changing a rule) replaces the old quarantine
+  entries for that run and keeps the history in `meta.validation_runs`.
+
+With the generated data, validation finds exactly the 351 bad rows listed in
+`_manifest.json` (a test checks this).
 
 ## Tests
 
@@ -137,7 +167,8 @@ src/commercelake/
   api/         FastAPI app
   core/        settings, DB, models, datasets, sources, security helpers
   connectors/  CSV and API connectors (one shared interface)
-  pipelines/   ingestion logic + Prefect flows
+  validation/  rules (contracts per dataset) + the engine that applies them
+  pipelines/   ingest, validate, run (both together) + Prefect flows
   mock_api/    the fake shop API
   generator/   creates the synthetic shop data
   cli.py       command line tool

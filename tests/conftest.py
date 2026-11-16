@@ -56,7 +56,8 @@ def db(engine):
     raw = ", ".join(f"raw.{name}" for name in DATASETS)
     with engine.begin() as conn:
         conn.execute(text(
-            f"TRUNCATE {raw}, meta.checkpoints, meta.pipeline_runs, meta.sources "
+            f"TRUNCATE {raw}, quarantine.records, meta.quality_results, "
+            "meta.validation_runs, meta.checkpoints, meta.pipeline_runs, meta.sources "
             "RESTART IDENTITY CASCADE"))
     return engine
 
