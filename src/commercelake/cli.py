@@ -3,8 +3,11 @@
   sources add NAME --type csv --config '{"path": "data/source/csv"}'
   sources list
   sources test NAME
-  ingest SOURCE [--dataset orders --dataset customers] [--no-prefect]
+  ingest SOURCE [--dataset orders ...] [--no-prefect] [--skip-validation]
+  validate SOURCE [--dataset orders ...] [--run RUN_ID]
   runs [--limit 20]
+  quality [--limit 20] | quality --run VALIDATION_RUN_ID
+  quarantine [--dataset orders] [--limit 20]
 
 The API endpoints (Day 5) will call the same functions as this CLI.
 """
@@ -20,7 +23,13 @@ from sqlalchemy.orm import Session
 
 from commercelake.core.datasets import DATASETS
 from commercelake.core.db import get_engine
-from commercelake.core.models import PipelineRun, Source
+from commercelake.core.models import (
+    PipelineRun,
+    QualityResult,
+    QuarantineRecord,
+    Source,
+    ValidationRun,
+)
 from commercelake.core.sources import SourceError, list_sources, register_source, test_source
 
 
@@ -63,30 +72,58 @@ def cmd_sources_test(args) -> int:
     return 0 if result.ok else 1
 
 
-def cmd_ingest(args) -> int:
-    from commercelake.pipelines.ingest import IngestionFailed, run_ingestion
+def _print_result(r) -> None:
+    i, v = r.ingest, r.validation
+    line = f"{'OK  ' if r.ok else 'FAIL'}  {r.dataset:<12}"
+    if i:
+        line += f" ingest run={i.run_id:<4} rows={i.rows_stored:<6}"
+    if v:
+        line += f" valid={v.rows_valid:<6} quarantined={v.rows_quarantined:<4}"
+    if r.problem:
+        line += f" {r.problem}"
+    print(line)
 
-    datasets = args.dataset or list(DATASETS)
+
+def cmd_ingest(args) -> int:
+    datasets = [d for d in DATASETS if d in set(args.dataset or DATASETS)]  # parents first
+    validate = not args.skip_validation
     if args.no_prefect:
-        failed = 0
-        for d in datasets:
-            try:
-                s = run_ingestion(args.source, d)
-                print(f"OK    {d:<12} run={s.run_id:<4} rows={s.rows_stored:<6} "
-                      f"{s.duration_seconds}s")
-            except IngestionFailed as exc:
-                failed += 1
-                print(f"FAIL  {d:<12} run={exc.summary.run_id:<4} {exc.summary.error}")
-        return 1 if failed else 0
+        from commercelake.pipelines.run import ingest_and_validate
+
+        results = [ingest_and_validate(args.source, d, validate=validate) for d in datasets]
+        for r in results:
+            _print_result(r)
+        return 0 if all(r.ok for r in results) else 1
 
     # Imported here: Prefect is slow to import and only needed for this command.
     from commercelake.pipelines.flows import ingest_source_flow
     try:
-        ingest_source_flow(args.source, datasets)
+        ingest_source_flow(args.source, datasets, validate=validate)
     except RuntimeError as exc:
         print(f"FAIL  {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def cmd_validate(args) -> int:
+    """Re-validate the latest (or a given) ingestion run, e.g. after changing a rule."""
+    from commercelake.pipelines.validate import ValidationFailed, run_validation
+
+    if args.run and len(args.dataset or []) != 1:
+        print("--run needs exactly one --dataset", file=sys.stderr)
+        return 2
+    failed = 0
+    for d in [d for d in DATASETS if d in set(args.dataset or DATASETS)]:
+        try:
+            s = run_validation(args.source, d, args.run)
+            print(f"OK    {d:<12} validation={s.validation_run_id:<4} "
+                  f"ingest run={s.ingest_run_id:<4} valid={s.rows_valid:<6} "
+                  f"quarantined={s.rows_quarantined}")
+        except ValidationFailed as exc:
+            failed += 1
+            s = exc.summary
+            print(f"FAIL  {d:<12} validation={s.validation_run_id:<4} {s.error}")
+    return 1 if failed else 0
 
 
 def cmd_runs(args) -> int:
@@ -101,6 +138,42 @@ def cmd_runs(args) -> int:
                  r.error_message] for r, name in rows],
                ["RUN", "SOURCE", "DATASET", "MODE", "STATUS", "READ", "STORED",
                 "STARTED", "TOOK", "ERROR"])
+    return 0
+
+
+def cmd_quality(args) -> int:
+    with Session(get_engine()) as session:
+        if args.run:
+            rows = session.scalars(select(QualityResult)
+                                   .where(QualityResult.validation_run_id == args.run)
+                                   .order_by(QualityResult.failed.desc(), QualityResult.field))
+            _table([[q.field, q.rule, q.checked, q.checked - q.failed, q.failed,
+                     f"{(q.checked - q.failed) / q.checked:.1%}" if q.checked else "-"]
+                    for q in rows], ["FIELD", "RULE", "CHECKED", "PASSED", "FAILED", "PASS_RATE"])
+            return 0
+        rows = session.execute(
+            select(ValidationRun, Source.name).join(Source)
+            .order_by(ValidationRun.id.desc()).limit(args.limit)).all()
+        _table([[v.id, name, v.dataset, v.ingest_run_id, v.status, v.rows_checked,
+                 v.rows_valid, v.rows_quarantined,
+                 f"{v.rows_quarantined / v.rows_checked:.1%}" if v.rows_checked else "-",
+                 v.error_message] for v, name in rows],
+               ["VALIDATION", "SOURCE", "DATASET", "INGEST_RUN", "STATUS", "CHECKED",
+                "VALID", "QUARANTINED", "BAD_RATE", "ERROR"])
+    print("\nDetails per rule: python -m commercelake.cli quality --run VALIDATION_ID")
+    return 0
+
+
+def cmd_quarantine(args) -> int:
+    with Session(get_engine()) as session:
+        query = select(QuarantineRecord).order_by(QuarantineRecord.id.desc()).limit(args.limit)
+        if args.dataset:
+            query = query.where(QuarantineRecord.dataset == args.dataset)
+        rows = session.scalars(query).all()
+        _table([[q.dataset, q.record_key, f"{q.source_location}:{q.source_position}",
+                 "; ".join(f"{i['field']} {i['message']}"
+                           + (f" ({i['value']})" if i.get("value") else "") for i in q.issues)]
+                for q in rows], ["DATASET", "KEY", "WHERE", "ISSUES"])
     return 0
 
 
@@ -126,11 +199,29 @@ def build_parser() -> argparse.ArgumentParser:
                      help="repeat for several; default: all datasets")
     ing.add_argument("--no-prefect", action="store_true",
                      help="run without Prefect (no Prefect server needed)")
+    ing.add_argument("--skip-validation", action="store_true",
+                     help="only load into raw; validate later with the validate command")
     ing.set_defaults(func=cmd_ingest)
+
+    val = sub.add_parser("validate", help="validate ingested data (UC-05)")
+    val.add_argument("source")
+    val.add_argument("--dataset", action="append", choices=list(DATASETS))
+    val.add_argument("--run", type=int, help="a specific ingestion run id")
+    val.set_defaults(func=cmd_validate)
 
     runs = sub.add_parser("runs", help="show recent pipeline runs (UC-09)")
     runs.add_argument("--limit", type=int, default=20)
     runs.set_defaults(func=cmd_runs)
+
+    qual = sub.add_parser("quality", help="data quality results (UC-06)")
+    qual.add_argument("--limit", type=int, default=20)
+    qual.add_argument("--run", type=int, help="validation run id: show every rule")
+    qual.set_defaults(func=cmd_quality)
+
+    quar = sub.add_parser("quarantine", help="records that failed validation")
+    quar.add_argument("--dataset", choices=list(DATASETS))
+    quar.add_argument("--limit", type=int, default=20)
+    quar.set_defaults(func=cmd_quarantine)
     return p
 
 
