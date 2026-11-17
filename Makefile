@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data migrate sources ingest validate runs quality quarantine test test-unit lint
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint
 
 help:           
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -15,6 +15,7 @@ down:
 
 reset:           
 	docker compose down -v
+	rm -rf data/raw/*/
 
 logs:            
 	docker compose logs -f
@@ -29,7 +30,8 @@ psql:
 	docker compose exec postgres sh -c 'psql -U $$POSTGRES_USER -d $$POSTGRES_DB'
 
 data:            
-	docker compose exec api python -m commercelake.generator --out data/source/csv
+	docker compose exec api python -m commercelake.generator --out data/source/csv \
+		$(if $(AS_OF),--as-of $(AS_OF))
 
 migrate:         
 	docker compose exec api alembic upgrade head
@@ -44,6 +46,25 @@ sources:
 
 ingest:         
 	docker compose exec api python -m commercelake.cli ingest $(or $(SOURCE),shop_csv)
+
+incremental:
+	docker compose exec api python -m commercelake.cli ingest $(or $(SOURCE),shop_csv) --incremental
+
+retry:
+	docker compose exec api python -m commercelake.cli retry $(RUN)
+
+checkpoints:
+	docker compose exec api python -m commercelake.cli checkpoints
+
+freshness:
+	docker compose exec api python -m commercelake.cli freshness
+
+clock:
+	@curl -s -X POST -H "X-API-Key: $$(grep ^SHOP_API_KEY .env | cut -d= -f2)" \
+		"localhost:$${MOCK_API_PORT:-8001}/_admin/clock$(if $(AS_OF),?as_of=$(AS_OF))"; echo
+
+schedule:
+	docker compose --profile scheduler up -d scheduler
 
 validate:       
 	docker compose exec api python -m commercelake.cli validate $(or $(SOURCE),shop_csv)

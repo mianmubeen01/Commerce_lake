@@ -233,16 +233,24 @@ def _orders(config, rng, customers, products, start, end):
 
         # Payments: sometimes the first try fails and the customer retries.
         if status != "pending":
-            pay_time = ordered_at + timedelta(minutes=rng.randint(1, 30))
+            first_try = ordered_at + timedelta(minutes=rng.randint(1, 30))
             method = weighted(rng, PAYMENT_METHODS)[0]
-            if rng.random() < 0.04:
+            failed_first = rng.random() < 0.04
+            paid_at = first_try + timedelta(minutes=rng.randint(2, 20)) if failed_first \
+                else first_try
+            if paid_at > end:
+                # Ordered just before the end date and not paid yet: still pending.
+                # (Without this, a payment would exist AFTER the end of the data.)
+                status = "pending"
+            else:
+                if failed_first:
+                    pay_seq += 1
+                    payments.append(_payment(pay_seq, order_id, net, method, "failed",
+                                             first_try))
                 pay_seq += 1
-                payments.append(_payment(pay_seq, order_id, net, method, "failed", pay_time))
-                pay_time += timedelta(minutes=rng.randint(2, 20))
-            pay_seq += 1
-            final_status = "refunded" if status == "cancelled" else "succeeded"
-            payments.append(_payment(pay_seq, order_id, net, method, final_status, pay_time))
-            order_updated = pay_time
+                final_status = "refunded" if status == "cancelled" else "succeeded"
+                payments.append(_payment(pay_seq, order_id, net, method, final_status, paid_at))
+                order_updated = paid_at
 
         # Refunds: about 6% of completed orders, full or partial, 2-30 days later.
         if status == "completed" and rng.random() < 0.06:

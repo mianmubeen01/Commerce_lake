@@ -91,6 +91,17 @@ def test_refund_never_exceeds_payment(clean):
         assert r["order_id"] in paid  # only paid orders get refunds
 
 
+def test_nothing_happens_after_the_end_date():
+    """Small configs put orders in the last minutes of the end date: their payments
+    must not land after it."""
+    for seed in range(5):
+        config = GeneratorConfig(seed=seed, n_customers=150, n_products=40, n_orders=600)
+        tables = generate(config).tables
+        end = f"{config.end_date.isoformat()}T23:59:59Z"
+        assert all(p["payment_date"] <= end for p in tables["payments"]), seed
+        assert all(o["updated_at"] <= end for o in tables["orders"]), seed
+
+
 def test_updated_at_is_never_before_created(clean):
     for o in clean["orders"]:
         assert ts(o["updated_at"]) >= ts(o["order_date"])

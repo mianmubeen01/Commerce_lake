@@ -148,6 +148,13 @@ def test_too_many_bad_rows_fails_the_run(loaded, db):
         run_validation("shop_csv", "inventory", engine=db)
 
 
+def test_alarm_ignores_tiny_loads(loaded, db):
+    """1 bad row in 3 is 33%, but 3 rows are too few to say the source is broken."""
+    summary = run_validation("shop_csv", "products", engine=db, max_invalid_rate=0.001,
+                             min_rows_for_alarm=10_000)
+    assert summary.status == "success" and summary.rows_quarantined > 0
+
+
 def test_a_crash_rolls_back_and_is_recorded(loaded, db, monkeypatch):
     from commercelake.pipelines import validate as module
 

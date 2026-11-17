@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -81,8 +81,16 @@ def integer(min_value: int = 0) -> Check:
     return Check(f"integer>={min_value}", fn)
 
 
+# Allowed clock difference between the source and us.
+FUTURE_TOLERANCE = timedelta(days=1)
+
+
 def timestamp() -> Check:
-    """ISO 8601 with a timezone, e.g. 2026-10-31T14:05:00Z."""
+    """ISO 8601 with a timezone, e.g. 2026-10-31T14:05:00Z, and not in the future.
+
+    The future check matters for incremental loading: a record dated 2099 would
+    otherwise move the checkpoint to 2099 and every real record after it is skipped.
+    """
     def fn(value):
         try:
             parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -90,6 +98,8 @@ def timestamp() -> Check:
             return "not a valid timestamp"
         if parsed.tzinfo is None:
             return "timestamp has no timezone"
+        if parsed > datetime.now(UTC) + FUTURE_TOLERANCE:
+            return "timestamp is in the future"
         return None
     return Check("timestamp", fn)
 

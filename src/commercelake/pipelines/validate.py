@@ -6,6 +6,9 @@ Same pattern as ingest.py:
 
 Raw rows are NEVER changed or deleted. A raw row counts as "valid" when its
 ingestion run has a successful validation AND it is not in quarantine.
+
+On success, the checkpoint moves forward IN THE SAME TRANSACTION, using only
+the valid records (see core/checkpoints.py for why).
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from datetime import UTC, datetime
 from sqlalchemy import Connection, Engine, delete, exists, insert, select
 from sqlalchemy.orm import Session
 
+from commercelake.core.checkpoints import advance_checkpoint, max_cursor
+from commercelake.core.datasets import get_dataset
 from commercelake.core.db import get_engine
 from commercelake.core.models import (
     RAW_TABLES,
@@ -32,6 +37,7 @@ from commercelake.validation.rules import CONTRACTS
 
 # More bad records than this (share of the run) = something is broken at the source.
 DEFAULT_MAX_INVALID_RATE = 0.10
+MIN_ROWS_FOR_ALARM = 50
 
 
 class ValidationError(SourceError):
@@ -50,6 +56,7 @@ class ValidationSummary:
     rows_quarantined: int = 0
     top_issues: list[tuple[str, int]] = field(default_factory=list)
     error: str | None = None
+    checkpoint: str | None = None
 
     @property
     def invalid_rate(self) -> float:
@@ -87,6 +94,7 @@ def run_validation(
     *,
     engine: Engine | None = None,
     max_invalid_rate: float = DEFAULT_MAX_INVALID_RATE,
+    min_rows_for_alarm: int = MIN_ROWS_FOR_ALARM,
 ) -> ValidationSummary:
     engine = engine or get_engine()
     contract = CONTRACTS[dataset]
@@ -167,12 +175,17 @@ def run_validation(
                 f"{i.rule}:{i.field}" for _, issues in outcome.quarantined for i in issues
             ).most_common(5)
 
-            if summary.invalid_rate > max_invalid_rate:
+            if (summary.rows_checked >= min_rows_for_alarm
+                    and summary.invalid_rate > max_invalid_rate):
                 summary.status = "failed"
                 summary.error = (f"{summary.invalid_rate:.1%} of records are invalid "
                                  f"(limit {max_invalid_rate:.0%}). Check the source.")
             else:
                 summary.status = "success"
+                newest = max_cursor(get_dataset(dataset), (r.payload for r in outcome.valid))
+                if newest:
+                    summary.checkpoint = advance_checkpoint(conn, source_id, dataset,
+                                                            ingest_id, newest)
             _finish(conn, vrun_id, summary, error_type="TooManyInvalid"
                     if summary.status == "failed" else None)
 

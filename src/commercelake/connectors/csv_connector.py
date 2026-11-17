@@ -42,7 +42,8 @@ class CsvConnector(Connector):
             for row_number, row in enumerate(csv.DictReader(fh), start=1):
                 # CSV files cannot filter on the server side, so we filter here.
                 # ISO-8601 UTC timestamps sort correctly as plain text.
-                if since is not None and (row.get(cursor) or "") <= since:
+                # Inclusive (>= since), same as the API: see core/checkpoints.py.
+                if since is not None and (row.get(cursor) or "") < since:
                     continue
                 records.append(row)
                 positions.append(row_number)

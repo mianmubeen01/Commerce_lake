@@ -148,6 +148,26 @@ def test_landing_files_are_written(db, source_files, tmp_path):
     assert not list(tmp_path.rglob("*.partial"))
 
 
+def test_old_landing_folders_never_block_a_run(db, source_files, tmp_path):
+    """After `make reset` run ids restart at 1, but data/raw/ still has old folders."""
+    add_csv_source(db, source_files)
+    old = tmp_path / "shop_csv" / "refunds" / "run=1"
+    old.mkdir(parents=True)
+    (old / "part-00001.jsonl").write_text("old data\n")
+    stale_partial = tmp_path / "shop_csv" / "refunds" / "run=1.partial"
+    stale_partial.mkdir()
+    (stale_partial / "part-00099.jsonl").write_text("half-written\n")
+
+    summary = run_ingestion("shop_csv", "refunds", engine=db, raw_root=tmp_path)
+
+    assert summary.status == "success" and summary.run_id == 1
+    new_files = sorted(p.name for p in old.iterdir())
+    assert "part-00099.jsonl" not in new_files              # stale partial was cleared
+    moved = list((tmp_path / "shop_csv" / "refunds").glob("run=1.old-*"))
+    assert len(moved) == 1                                   # old folder kept, aside
+    assert (moved[0] / "part-00001.jsonl").read_text() == "old data\n"
+
+
 def test_running_twice_keeps_both_runs_in_raw(db, source_files, tmp_path):
     """Raw is an append-only log. Duplicates across runs are removed later, in staging."""
     add_csv_source(db, source_files)

@@ -3,11 +3,15 @@
   sources add NAME --type csv --config '{"path": "data/source/csv"}'
   sources list
   sources test NAME
-  ingest SOURCE [--dataset orders ...] [--no-prefect] [--skip-validation]
+  ingest SOURCE [--incremental] [--dataset orders ...] [--no-prefect] [--skip-validation]
   validate SOURCE [--dataset orders ...] [--run RUN_ID]
+  retry RUN_ID
   runs [--limit 20]
+  checkpoints
+  freshness [--max-age-hours 24]
   quality [--limit 20] | quality --run VALIDATION_RUN_ID
   quarantine [--dataset orders] [--limit 20]
+  schedule SOURCE [--every-minutes 60]
 
 The API endpoints (Day 5) will call the same functions as this CLI.
 """
@@ -24,6 +28,7 @@ from sqlalchemy.orm import Session
 from commercelake.core.datasets import DATASETS
 from commercelake.core.db import get_engine
 from commercelake.core.models import (
+    Checkpoint,
     PipelineRun,
     QualityResult,
     QuarantineRecord,
@@ -76,9 +81,10 @@ def _print_result(r) -> None:
     i, v = r.ingest, r.validation
     line = f"{'OK  ' if r.ok else 'FAIL'}  {r.dataset:<12}"
     if i:
-        line += f" ingest run={i.run_id:<4} rows={i.rows_stored:<6}"
+        line += f" {i.mode} run={i.run_id:<4} rows={i.rows_stored:<6}"
     if v:
         line += f" valid={v.rows_valid:<6} quarantined={v.rows_quarantined:<4}"
+        line += f" checkpoint={v.checkpoint or '-'}"
     if r.problem:
         line += f" {r.problem}"
     print(line)
@@ -87,10 +93,12 @@ def _print_result(r) -> None:
 def cmd_ingest(args) -> int:
     datasets = [d for d in DATASETS if d in set(args.dataset or DATASETS)]  # parents first
     validate = not args.skip_validation
+    mode = "incremental" if args.incremental else "historical"
     if args.no_prefect:
         from commercelake.pipelines.run import ingest_and_validate
 
-        results = [ingest_and_validate(args.source, d, validate=validate) for d in datasets]
+        results = [ingest_and_validate(args.source, d, mode, validate=validate)
+                   for d in datasets]
         for r in results:
             _print_result(r)
         return 0 if all(r.ok for r in results) else 1
@@ -98,7 +106,7 @@ def cmd_ingest(args) -> int:
     # Imported here: Prefect is slow to import and only needed for this command.
     from commercelake.pipelines.flows import ingest_source_flow
     try:
-        ingest_source_flow(args.source, datasets, validate=validate)
+        ingest_source_flow(args.source, datasets, mode=mode, with_validation=validate)
     except RuntimeError as exc:
         print(f"FAIL  {exc}", file=sys.stderr)
         return 1
@@ -126,18 +134,60 @@ def cmd_validate(args) -> int:
     return 1 if failed else 0
 
 
+def cmd_retry(args) -> int:
+    from commercelake.pipelines.run import retry_run
+
+    result = retry_run(args.run_id)
+    print(f"Retrying run {args.run_id}:")
+    _print_result(result)
+    return 0 if result.ok else 1
+
+
 def cmd_runs(args) -> int:
     with Session(get_engine()) as session:
         rows = session.execute(
             select(PipelineRun, Source.name).join(Source)
             .order_by(PipelineRun.id.desc()).limit(args.limit)
         ).all()
-        _table([[r.id, name, r.dataset, r.mode, r.status, r.rows_read, r.rows_stored,
+        _table([[r.id, name, r.dataset, r.mode, r.status, r.attempt, r.retry_of_run_id,
+                 r.cursor_from, r.rows_read, r.rows_stored,
                  r.started_at.strftime("%Y-%m-%d %H:%M:%S"),
                  r.finished_at and f"{(r.finished_at - r.started_at).total_seconds():.1f}s",
                  r.error_message] for r, name in rows],
-               ["RUN", "SOURCE", "DATASET", "MODE", "STATUS", "READ", "STORED",
-                "STARTED", "TOOK", "ERROR"])
+               ["RUN", "SOURCE", "DATASET", "MODE", "STATUS", "TRY", "RETRY_OF", "SINCE",
+                "READ", "STORED", "STARTED", "TOOK", "ERROR"])
+    return 0
+
+
+def cmd_checkpoints(args) -> int:
+    with Session(get_engine()) as session:
+        rows = session.execute(select(Checkpoint, Source.name).join(Source)
+                               .order_by(Source.name, Checkpoint.dataset)).all()
+        _table([[name, c.dataset, c.cursor_value, c.run_id,
+                 c.updated_at.strftime("%Y-%m-%d %H:%M:%S")] for c, name in rows],
+               ["SOURCE", "DATASET", "CHECKPOINT", "SET_BY_RUN", "UPDATED_AT"])
+    return 0
+
+
+def cmd_freshness(args) -> int:
+    from datetime import timedelta
+
+    from commercelake.pipelines.monitor import freshness
+
+    rows = freshness(max_age=timedelta(hours=args.max_age_hours))
+    _table([[f.source, f.dataset, f.status.upper() if f.status != "fresh" else f.status,
+             f.last_good_at and f.last_good_at.strftime("%Y-%m-%d %H:%M"),
+             f.age and f"{f.age.total_seconds() / 3600:.1f}h", f.checkpoint] for f in rows],
+           ["SOURCE", "DATASET", "STATUS", "LAST_GOOD_LOAD", "AGE", "CHECKPOINT"])
+    return 1 if any(f.status == "stale" for f in rows) else 0
+
+
+def cmd_schedule(args) -> int:
+    from commercelake.pipelines.flows import serve_incremental
+
+    print(f"Incremental loads for '{args.source}' every {args.every_minutes} min. "
+          "See them in the Prefect UI. Ctrl+C to stop.")
+    serve_incremental(args.source, args.every_minutes)
     return 0
 
 
@@ -193,8 +243,10 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("name")
     test.set_defaults(func=cmd_sources_test)
 
-    ing = sub.add_parser("ingest", help="historical ingestion into the raw layer (UC-04)")
+    ing = sub.add_parser("ingest", help="ingest into raw + validate (UC-04 / UC-05)")
     ing.add_argument("source")
+    ing.add_argument("--incremental", action="store_true",
+                     help="only records changed since the checkpoint (default: historical)")
     ing.add_argument("--dataset", action="append", choices=list(DATASETS),
                      help="repeat for several; default: all datasets")
     ing.add_argument("--no-prefect", action="store_true",
@@ -209,9 +261,20 @@ def build_parser() -> argparse.ArgumentParser:
     val.add_argument("--run", type=int, help="a specific ingestion run id")
     val.set_defaults(func=cmd_validate)
 
+    rty = sub.add_parser("retry", help="retry a failed ingestion run (UC-10)")
+    rty.add_argument("run_id", type=int)
+    rty.set_defaults(func=cmd_retry)
+
     runs = sub.add_parser("runs", help="show recent pipeline runs (UC-09)")
     runs.add_argument("--limit", type=int, default=20)
     runs.set_defaults(func=cmd_runs)
+
+    sub.add_parser("checkpoints", help="incremental checkpoints per dataset").set_defaults(
+        func=cmd_checkpoints)
+
+    fresh = sub.add_parser("freshness", help="age of the newest good data per dataset")
+    fresh.add_argument("--max-age-hours", type=float, default=24)
+    fresh.set_defaults(func=cmd_freshness)
 
     qual = sub.add_parser("quality", help="data quality results (UC-06)")
     qual.add_argument("--limit", type=int, default=20)
@@ -222,6 +285,11 @@ def build_parser() -> argparse.ArgumentParser:
     quar.add_argument("--dataset", choices=list(DATASETS))
     quar.add_argument("--limit", type=int, default=20)
     quar.set_defaults(func=cmd_quarantine)
+
+    sch = sub.add_parser("schedule", help="run incremental loads on a timer (Prefect)")
+    sch.add_argument("source")
+    sch.add_argument("--every-minutes", type=int, default=60)
+    sch.set_defaults(func=cmd_schedule)
     return p
 
 

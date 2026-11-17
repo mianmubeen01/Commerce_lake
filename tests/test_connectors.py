@@ -61,7 +61,7 @@ def test_csv_positions_match_the_generator_manifest(source_files):
 def test_csv_since_returns_only_newer_rows(source_files):
     since = "2026-09-01T00:00:00Z"
     got = [r for b in CsvConnector(source_files).extract("orders", since=since) for r in b.records]
-    assert got and all(r["updated_at"] > since for r in got)
+    assert got and all(r["updated_at"] >= since for r in got)
 
 
 def test_csv_missing_folder_fails_connection_test(tmp_path):
@@ -111,7 +111,18 @@ def test_api_page_edges(mock_state, page_size):
 def test_api_since_filter(api):
     since = "2026-09-01T00:00:00Z"
     got = [r for b in api.extract("orders", since=since) for r in b.records]
-    assert got and all(r["updated_at"] > since for r in got)
+    assert got and all(r["updated_at"] >= since for r in got)  # inclusive boundary
+
+
+def test_since_boundary_is_inclusive_in_both_connectors(api, source_files):
+    """A record exactly AT the checkpoint must be read again, never skipped."""
+    rows = [r for b in CsvConnector(source_files).extract("orders") for r in b.records]
+    at = sorted(r["updated_at"] for r in rows if r["order_id"])[-1]  # the newest real value
+    from_csv = [r for b in CsvConnector(source_files).extract("orders", since=at)
+                for r in b.records]
+    from_api = [r for b in api.extract("orders", since=at) for r in b.records]
+    assert any(r["updated_at"] == at for r in from_csv)
+    assert any(r["updated_at"] == at for r in from_api)
 
 
 def test_api_wrong_key_is_an_authentication_failure(api, monkeypatch):
@@ -120,6 +131,13 @@ def test_api_wrong_key_is_an_authentication_failure(api, monkeypatch):
     assert not result.ok and "Authentication failed" in result.message
     with pytest.raises(AuthenticationFailed):
         list(api.extract("orders"))
+
+
+def test_api_that_reports_down_fails_the_connection_test(api, mock_state):
+    """The API answers, but says it is down: that is NOT a passing test."""
+    mock_state.down = True
+    result = api.test_connection()
+    assert not result.ok and "reports status 'down'" in result.message
 
 
 def test_api_outage_fails_after_retries_and_hides_the_key(api, mock_state, shop_key):
