@@ -4,8 +4,8 @@ An e-commerce data engineering platform (portfolio project). It brings in shop d
 (orders, customers, products, payments), checks and cleans it, stores it in a
 warehouse, and shows it on dashboards.
 
-> Status: **Step 4 – validation.** Data is ingested into raw, every record is checked,
-> and bad records go to quarantine with the reasons. A quality report is kept per run.
+> Status: **Step 5 – incremental loading.** Historical and incremental loads, every record
+> validated, checkpoints that only move after success, retry, freshness and a scheduler.
 
 ## What runs
 
@@ -32,10 +32,11 @@ make ingest SOURCE=shop_api
 make runs                 # see what happened
 make quality              # data quality per validation run
 make quarantine DATASET=orders   # the bad records and why
+make incremental          # load only what changed since the checkpoint
 ```
 
-**Upgrading an existing `.env`:** copy the new `SHOP_API_KEY` / `MOCK_API_*` lines from
-`.env.example` into your `.env`.
+**Upgrading an existing `.env`:** copy any new lines from `.env.example` into your
+`.env` (Step 3: `SHOP_API_KEY`, `MOCK_API_*`; Step 5: `MOCK_API_AS_OF`, `SCHEDULE_*`).
 
 Metabase takes about 1 minute to start the first time.
 
@@ -108,9 +109,13 @@ CLI (inside the api container: `docker compose exec api python -m commercelake.c
 ```
 sources add NAME --type csv|api --config '{...}'
 sources list | sources test NAME
-ingest SOURCE [--dataset orders ...] [--no-prefect] [--skip-validation]
+ingest SOURCE [--incremental] [--dataset orders ...] [--no-prefect] [--skip-validation]
 validate SOURCE [--dataset orders ...] [--run RUN_ID]
+retry RUN_ID
 runs [--limit 20]
+checkpoints
+freshness [--max-age-hours 24]
+schedule SOURCE [--every-minutes 60]
 quality [--run VALIDATION_ID]
 quarantine [--dataset orders] [--limit 20]
 ```
@@ -149,6 +154,42 @@ raw.<dataset> ──► rules (validation/rules.py) ──► valid      (raw ro
 
 With the generated data, validation finds exactly the 351 bad rows listed in
 `_manifest.json` (a test checks this).
+
+## Incremental loading (Step 5)
+
+```
+historical:   read everything                     ─┐
+incremental:  read cursor >= checkpoint            ├─► raw ─► validate ─► success?
+                                                   ─┘                       │ yes
+                         checkpoint = max cursor of the VALID records ◄─────┘ (same transaction)
+```
+
+- **Checkpoint rules** (`core/checkpoints.py`): moves only after ingestion **and**
+  validation succeed (same transaction), only forward, and only from valid records,
+  so a bad or future date can never push it past real data.
+- **Inclusive boundary (`>=`):** records at exactly the checkpoint time are read again,
+  so nothing that shares a timestamp is missed. The few duplicate rows are removed in
+  staging. (Inventory's cursor is a date, so its latest weekly snapshot is re-read.)
+- **Retry** (`make retry RUN=<id>`): re-runs a failed run with the same mode. A failed run
+  left no data and did not move the checkpoint, so the retry reads from the same point.
+  Linked in `meta.pipeline_runs` (`attempt`, `retry_of_run_id`). Max 5 attempts.
+- **Freshness** (`make freshness`): age of the newest successfully validated load per
+  dataset: `fresh`, `STALE` (older than 24 h) or `NEVER`.
+- **Scheduler** (`make schedule`): a Prefect deployment that runs incremental loads every
+  `SCHEDULE_EVERY_MINUTES` (off by default; needs a historical load first).
+
+**Try it with the "time machine"** — the source can show the shop as of a date:
+
+```bash
+make data AS_OF=2026-09-30   # the shop on 30 September
+make ingest                  # historical load; checkpoints are set
+make data                    # time moves to 31 October: new AND changed records
+make incremental             # loads only the changes (e.g. ~500 of 4,080 orders)
+make checkpoints
+```
+
+For the API source use `make clock AS_OF=2026-09-30` and `make clock` instead of
+`make data`.
 
 ## Tests
 

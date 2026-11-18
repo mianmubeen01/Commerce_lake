@@ -1,4 +1,7 @@
-"""Historical ingestion: source -> raw layer, with a run record (UC-04).
+"""Ingestion: source -> raw layer, with a run record (UC-04 historical, UC-05 incremental).
+
+  historical  = read everything the source has
+  incremental = read only records changed since the checkpoint (core/checkpoints.py)
 
 Two separate database transactions, on purpose:
 
@@ -25,9 +28,10 @@ from sqlalchemy import Engine, insert
 from sqlalchemy.orm import Session
 
 from commercelake.connectors import Batch, build_connector
+from commercelake.core.checkpoints import get_checkpoint
 from commercelake.core.datasets import get_dataset, record_key
 from commercelake.core.db import get_engine
-from commercelake.core.models import RAW_TABLES, PipelineRun
+from commercelake.core.models import RAW_TABLES, RUN_MODES, PipelineRun
 from commercelake.core.security import safe_error_message
 from commercelake.core.sources import ConnectorFactory, SourceError, get_source
 
@@ -44,6 +48,8 @@ class RunSummary:
     rows_stored: int
     duration_seconds: float
     error: str | None = None
+    mode: str = "historical"
+    cursor_from: str | None = None
 
 
 class IngestionFailed(Exception):
@@ -69,9 +75,10 @@ def run_ingestion(
     connector_factory: ConnectorFactory = build_connector,
     raw_root: Path = DEFAULT_RAW_ROOT,
     prefect_flow_run_id: str | None = None,
+    retry_of: PipelineRun | None = None,
 ) -> RunSummary:
-    if mode != "historical":
-        raise ValueError("Only mode='historical' exists so far (incremental comes on Day 4)")
+    if mode not in RUN_MODES:
+        raise ValueError(f"mode must be one of {RUN_MODES}")
     spec = get_dataset(dataset)
     engine = engine or get_engine()
 
@@ -84,8 +91,19 @@ def run_ingestion(
                 f"Run: python -m commercelake.cli sources test {source_name}")
         source_id, source_type, config = source.id, source.source_type, dict(source.config)
 
+        since = None
+        if mode == "incremental":
+            since = get_checkpoint(session.connection(), source_id, dataset)
+            if since is None:
+                raise SourceError(
+                    f"No checkpoint for {source_name}.{dataset} yet. Run a historical "
+                    "load first (a checkpoint is set after it is validated).")
+
         run = PipelineRun(source_id=source_id, dataset=dataset, mode=mode,
-                          status="running", prefect_flow_run_id=prefect_flow_run_id)
+                          status="running", prefect_flow_run_id=prefect_flow_run_id,
+                          cursor_from=since,
+                          retry_of_run_id=retry_of.id if retry_of else None,
+                          attempt=retry_of.attempt + 1 if retry_of else 1)
         session.add(run)
         session.commit()
         run_id, started = run.id, run.started_at
@@ -98,10 +116,12 @@ def run_ingestion(
     try:
         connector = connector_factory(source_type, config)
         table = RAW_TABLES[dataset]
-        partial_dir.mkdir(parents=True, exist_ok=True)
+        # A ".partial" folder is never valid data: clear any leftover before writing.
+        shutil.rmtree(partial_dir, ignore_errors=True)
+        partial_dir.mkdir(parents=True)
 
         with engine.begin() as conn:  # one transaction: commit at the end, rollback on error
-            for part, batch in enumerate(connector.extract(dataset), start=1):
+            for part, batch in enumerate(connector.extract(dataset, since=since), start=1):
                 positions = batch.positions or [None] * len(batch.records)
                 rows = [
                     {
@@ -121,6 +141,12 @@ def run_ingestion(
 
         # Data is committed: now make the landing files "final" too.
         final_dir = landing / f"run={run_id}"
+        if final_dir.exists():
+            # Left over from an OLDER database: after `make reset` run ids start at 1
+            # again, but data/raw is a normal folder and is kept. Move it aside, never
+            # delete it, and never fail a good run because of it.
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            final_dir.rename(landing / f"run={run_id}.old-{stamp}")
         partial_dir.rename(final_dir)
 
     except Exception as exc:
@@ -128,10 +154,13 @@ def run_ingestion(
         # rows_stored = 0: the data transaction was rolled back, nothing was kept.
         summary = _finish(engine, run_id, source_name, dataset, started,
                           "failed", rows_read, 0, exc)
+        summary.mode, summary.cursor_from = mode, since
         raise IngestionFailed(summary) from exc
 
-    return _finish(engine, run_id, source_name, dataset, started,
-                   "success", rows_read, rows_read, None)
+    summary = _finish(engine, run_id, source_name, dataset, started,
+                      "success", rows_read, rows_read, None)
+    summary.mode, summary.cursor_from = mode, since
+    return summary
 
 
 def _write_landing_file(path: Path, batch: Batch) -> None:

@@ -76,11 +76,15 @@ class ApiConnector(Connector):
 
     def test_connection(self) -> ConnectionResult:
         try:
-            self._get("/health")
+            body = self._get("/health")
         except AuthenticationFailed as exc:
             return ConnectionResult(False, f"Authentication failed: {exc}")
         except ConnectorError as exc:
             return ConnectionResult(False, f"Connection failed: {exc}")
+        status = body.get("status") if isinstance(body, dict) else None
+        if status != "ok":
+            return ConnectionResult(False, f"Connection failed: the source reports status "
+                                           f"'{status}'")
         return ConnectionResult(True, f"OK: connected to {self.base_url}")
 
     def list_datasets(self) -> list[str]:

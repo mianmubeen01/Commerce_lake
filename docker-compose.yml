@@ -68,8 +68,33 @@ services:
       SHOP_API_KEY: ${SHOP_API_KEY}
       MOCK_API_FAILURE_RATE: ${MOCK_API_FAILURE_RATE:-0}
       MOCK_API_DOWN: ${MOCK_API_DOWN:-false}
+      MOCK_API_AS_OF: ${MOCK_API_AS_OF:-}
+    volumes:
+      - ./src:/app/src       
     ports:
       - "${MOCK_API_PORT:-8001}:8001"
+
+  # Runs incremental loads on a timer. Off by default; start with: make schedule
+  # (the source must already have a historical load, so checkpoints exist).
+  scheduler:
+    build: .
+    image: commercelake-app
+    profiles: ["scheduler"]
+    command: python -m commercelake.cli schedule ${SCHEDULE_SOURCE:-shop_csv} --every-minutes ${SCHEDULE_EVERY_MINUTES:-60}
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      PREFECT_API_URL: http://prefect-server:4200/api
+    volumes:
+      - ./src:/app/src
+      - ./data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prefect-server:
+        condition: service_started
+    restart: unless-stopped
 
   # Metabase: business dashboards, reads from the warehouse schema.
   metabase:

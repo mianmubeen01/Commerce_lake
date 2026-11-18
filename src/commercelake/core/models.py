@@ -100,12 +100,13 @@ class PipelineRun(Base):
     error_type: Mapped[str | None] = mapped_column(String(100))
     error_message: Mapped[str | None] = mapped_column(Text)
     prefect_flow_run_id: Mapped[str | None] = mapped_column(String(64))
+    cursor_from: Mapped[str | None] = mapped_column(String(64))
 
 
 class Checkpoint(Base):
     """The 'bookmark' per source + dataset: how far we have safely processed.
 
-    Created now; used by incremental ingestion (Day 4).
+    Rules and helpers: core/checkpoints.py.
     """
 
     __tablename__ = "checkpoints"
