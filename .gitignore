@@ -19,6 +19,7 @@ data/source/
 dbt/target/
 dbt/logs/
 dbt/dbt_packages/
+dbt/.user.yml
 
 # Frontend
 frontend/node_modules/

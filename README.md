@@ -4,8 +4,8 @@ An e-commerce data engineering platform (portfolio project). It brings in shop d
 (orders, customers, products, payments), checks and cleans it, stores it in a
 warehouse, and shows it on dashboards.
 
-> Status: **Step 5 – incremental loading.** Historical and incremental loads, every record
-> validated, checkpoints that only move after success, retry, freshness and a scheduler.
+> Status: **Step 6 – warehouse.** Data is loaded, validated and turned by dbt into clean
+> staging tables and a star-schema warehouse, tested on every build.
 
 ## What runs
 
@@ -33,6 +33,8 @@ make runs                 # see what happened
 make quality              # data quality per validation run
 make quarantine DATASET=orders   # the bad records and why
 make incremental          # load only what changed since the checkpoint
+make transform            # rebuild staging + warehouse with dbt
+make pipeline             # incremental load + validate + transform (what the scheduler runs)
 ```
 
 **Upgrading an existing `.env`:** copy any new lines from `.env.example` into your
@@ -191,6 +193,43 @@ make checkpoints
 For the API source use `make clock AS_OF=2026-09-30` and `make clock` instead of
 `make data`.
 
+## Warehouse with dbt (Step 6)
+
+```
+raw.<dataset>  ──►  staging.stg_<dataset>          ──►  warehouse (star schema)
+(every version,     valid rows only, LATEST version      dim_customer  dim_product  dim_date
+ bad rows too)      per key, real types                  fact_orders  fact_order_items
+                                                         fact_payments  fact_refunds
+                                                         fact_inventory_snapshot
+```
+
+- **Staging** (`dbt/models/staging`): keeps only valid raw rows (the same rule as
+  `is_valid_clause()`, in the `valid_raw` macro), keeps the newest version of each
+  business key (`row_number() ... order by updated_at desc`), and casts JSON text to real
+  types (`numeric(12,2)`, `timestamptz`, `int`).
+- **Warehouse** (`dbt/models/warehouse`): facts point at dimensions; revenue is defined
+  once, in `fact_orders`:
+  `net_revenue = items − discount − refunds` for completed/processing orders, else 0.
+  Dates are converted in UTC.
+- **Tests on every build:** unique/not-null keys, every fact row points at a real
+  dimension row, allowed values, and business rules across tables (paid = order total,
+  refunds ≤ paid, revenue ≥ 0) that record-by-record validation cannot see.
+- **Only after a fully successful load:** `make pipeline` (and the scheduler) transform
+  only when every dataset loaded and validated, so the warehouse never mixes new orders
+  with old items. Each build is recorded in `meta.transform_runs` (`make transforms`).
+- Staging and warehouse are built as tables + `ANALYZE` (views over JSON made Postgres
+  choose a 20× slower join plan). One transform at a time (Postgres advisory lock).
+- Alembic manages `meta`, `raw`, `quarantine`; dbt owns `staging` and `warehouse`.
+
+**Known limitation:** `dbt build` replaces tables one by one. If a dbt test fails halfway,
+some warehouse tables are already new and some are old. The failed build is recorded
+(`make transforms`). Fix for later: build into a separate schema and swap it in only when
+every test passed.
+
+Useful: `make transform` (quiet, one summary line), `docker compose exec api python -m
+commercelake.cli transform --verbose` (every model and test), `make dbt ARGS="test --select
+fact_orders"` (any dbt command).
+
 ## Tests
 
 ```bash
@@ -209,12 +248,12 @@ src/commercelake/
   core/        settings, DB, models, datasets, sources, security helpers
   connectors/  CSV and API connectors (one shared interface)
   validation/  rules (contracts per dataset) + the engine that applies them
-  pipelines/   ingest, validate, run (both together) + Prefect flows
+  pipelines/   ingest, validate, transform (dbt), run (the whole pipeline) + Prefect flows
   mock_api/    the fake shop API
   generator/   creates the synthetic shop data
   cli.py       command line tool
 migrations/    Alembic database migrations
-dbt/           SQL transformations (staging + warehouse)
+dbt/           dbt project: staging + warehouse models, macros, tests
 data/
   source/      generated "source system" files (not in Git)
   raw/         landed source files (not in Git)

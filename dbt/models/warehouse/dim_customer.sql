@@ -1,0 +1,28 @@
+-- One row per customer, with their order history summed up.
+-- "Type 1" dimension: it always shows the customer's CURRENT details.
+with order_stats as (
+    select
+        customer_id,
+        min(ordered_at)  as first_order_at,
+        max(ordered_at)  as last_order_at,
+        count(*)         as order_count
+    from {{ ref('stg_orders') }}
+    where status <> 'cancelled'
+    group by customer_id
+)
+
+select
+    c.customer_id,
+    c.customer_name,
+    c.email,
+    c.segment,
+    c.country,
+    c.city,
+    c.created_at                                   as signed_up_at,
+    (c.created_at at time zone 'UTC')::date        as signup_date,
+    s.first_order_at,
+    s.last_order_at,
+    coalesce(s.order_count, 0)                     as order_count,
+    coalesce(s.order_count, 0) > 1                 as is_repeat_customer
+from {{ ref('stg_customers') }} as c
+left join order_stats as s using (customer_id)

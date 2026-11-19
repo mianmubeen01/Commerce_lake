@@ -1,5 +1,5 @@
 """One dataset, end to end: ingest, then validate exactly that ingestion run.
-Also: retry a failed run (UC-10).
+Also: retry a failed run (UC-10), and the whole pipeline (all datasets + dbt).
 
 Plain Python (no Prefect), so the CLI's --no-prefect mode and tests can use it.
 """
@@ -12,10 +12,12 @@ from typing import Any
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from commercelake.core.datasets import DATASETS
 from commercelake.core.db import get_engine
 from commercelake.core.models import PipelineRun, Source
 from commercelake.core.sources import SourceError
 from commercelake.pipelines.ingest import IngestionFailed, RunSummary, run_ingestion
+from commercelake.pipelines.transform import TransformFailed, TransformSummary, run_transform
 from commercelake.pipelines.validate import (
     ValidationError,
     ValidationFailed,
@@ -101,3 +103,47 @@ def retry_run(run_id: int, *, engine: Engine | None = None, **options: Any) -> D
 
     return ingest_and_validate(source_name, old.dataset, old.mode, retry_of=old,
                                engine=engine, **options)
+
+
+@dataclass
+class PipelineResult:
+    datasets: list[DatasetResult]
+    transform: TransformSummary | None = None
+    transform_problem: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return all(r.ok for r in self.datasets) and self.transform_problem is None
+
+
+def run_pipeline(source_name: str, mode: str = "historical",
+                 datasets: list[str] | None = None, with_validation: bool = True,
+                 with_transform: bool = False, prefect_flow_run_id: str | None = None,
+                 **options: Any) -> PipelineResult:
+    """Load (and validate) datasets parents-first, then optionally run dbt.
+
+    The transform runs ONLY when every dataset succeeded. Otherwise the
+    warehouse keeps its last good, consistent state: it never mixes today's
+    orders with yesterday's order items.
+    """
+    wanted = set(datasets or DATASETS)
+    ordered = [d for d in DATASETS if d in wanted]
+    result = PipelineResult([
+        ingest_and_validate(source_name, d, mode, with_validation, prefect_flow_run_id,
+                            **options)
+        for d in ordered
+    ])
+    if not with_transform:
+        return result
+
+    failed = [r.dataset for r in result.datasets if not r.ok]
+    if failed:
+        result.transform_problem = (f"skipped: {', '.join(failed)} had problems, "
+                                    "so the warehouse keeps its last good state")
+        return result
+    try:
+        result.transform = run_transform(engine=options.get("engine"),
+                                         prefect_flow_run_id=prefect_flow_run_id)
+    except TransformFailed as exc:
+        result.transform, result.transform_problem = exc.summary, f"failed: {exc.summary.error}"
+    return result

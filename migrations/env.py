@@ -9,7 +9,7 @@ from commercelake.core.models import Base
 target_metadata = Base.metadata
 
 VERSION_TABLE_SCHEMA = "meta"
-MANAGED_SCHEMAS = {"meta", "raw", "quarantine", "staging", "warehouse"}
+MANAGED_SCHEMAS = {"meta", "raw", "quarantine"}
 
 
 def include_object(obj, name, type_, reflected, compare_to):

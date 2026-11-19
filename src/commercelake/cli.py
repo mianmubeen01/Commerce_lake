@@ -3,8 +3,11 @@
   sources add NAME --type csv --config '{"path": "data/source/csv"}'
   sources list
   sources test NAME
-  ingest SOURCE [--incremental] [--dataset orders ...] [--no-prefect] [--skip-validation]
+  ingest SOURCE [--incremental] [--transform] [--dataset orders ...] [--no-prefect]
+                [--skip-validation]
   validate SOURCE [--dataset orders ...] [--run RUN_ID]
+  transform [--no-prefect] [--verbose]
+  transforms [--limit 10]
   retry RUN_ID
   runs [--limit 20]
   checkpoints
@@ -33,6 +36,7 @@ from commercelake.core.models import (
     QualityResult,
     QuarantineRecord,
     Source,
+    TransformRun,
     ValidationRun,
 )
 from commercelake.core.sources import SourceError, list_sources, register_source, test_source
@@ -90,26 +94,75 @@ def _print_result(r) -> None:
     print(line)
 
 
+def _print_transform(summary, problem) -> None:
+    if summary is None:
+        print(f"SKIP  transform    {problem}")
+        return
+    print(f"{'OK  ' if summary.status == 'success' else 'FAIL'}  transform    "
+          f"run={summary.transform_run_id:<4} models={summary.models_built:<3} "
+          f"tests passed={summary.tests_passed} failed={summary.tests_failed} "
+          f"in {summary.duration_seconds}s" + (f" {problem}" if problem else ""))
+
+
 def cmd_ingest(args) -> int:
     datasets = [d for d in DATASETS if d in set(args.dataset or DATASETS)]  # parents first
     validate = not args.skip_validation
     mode = "incremental" if args.incremental else "historical"
+    if args.transform and not validate:
+        print("--transform needs validation (only validated data reaches the warehouse)",
+              file=sys.stderr)
+        return 2
     if args.no_prefect:
-        from commercelake.pipelines.run import ingest_and_validate
+        from commercelake.pipelines.run import run_pipeline
 
-        results = [ingest_and_validate(args.source, d, mode, validate=validate)
-                   for d in datasets]
-        for r in results:
+        result = run_pipeline(args.source, mode, datasets, validate, args.transform)
+        for r in result.datasets:
             _print_result(r)
-        return 0 if all(r.ok for r in results) else 1
+        if args.transform:
+            _print_transform(result.transform, result.transform_problem)
+        return 0 if result.ok else 1
 
     # Imported here: Prefect is slow to import and only needed for this command.
     from commercelake.pipelines.flows import ingest_source_flow
     try:
-        ingest_source_flow(args.source, datasets, mode=mode, with_validation=validate)
+        ingest_source_flow(args.source, datasets, mode=mode, with_validation=validate,
+                           with_transform=args.transform)
     except RuntimeError as exc:
         print(f"FAIL  {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+def cmd_transform(args) -> int:
+    if args.no_prefect:
+        from commercelake.pipelines.transform import TransformFailed, run_transform
+
+        try:
+            _print_transform(run_transform(verbose=args.verbose), None)
+        except TransformFailed as exc:
+            _print_transform(exc.summary, exc.summary.error)
+            return 1
+        return 0
+
+    from commercelake.pipelines.flows import transform_flow
+    try:
+        transform_flow(verbose=args.verbose)
+    except RuntimeError as exc:
+        print(f"FAIL  {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_transforms(args) -> int:
+    with Session(get_engine()) as session:
+        rows = session.scalars(select(TransformRun).order_by(TransformRun.id.desc())
+                               .limit(args.limit)).all()
+        _table([[t.id, t.status, t.models_built, t.tests_passed, t.tests_failed, t.warnings,
+                 t.started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                 t.finished_at and f"{(t.finished_at - t.started_at).total_seconds():.1f}s",
+                 t.error_message] for t in rows],
+               ["RUN", "STATUS", "MODELS", "TESTS_OK", "TESTS_FAILED", "WARN", "STARTED",
+                "TOOK", "ERROR"])
     return 0
 
 
@@ -253,7 +306,18 @@ def build_parser() -> argparse.ArgumentParser:
                      help="run without Prefect (no Prefect server needed)")
     ing.add_argument("--skip-validation", action="store_true",
                      help="only load into raw; validate later with the validate command")
+    ing.add_argument("--transform", action="store_true",
+                     help="then rebuild the warehouse with dbt (only if every dataset succeeded)")
     ing.set_defaults(func=cmd_ingest)
+
+    trf = sub.add_parser("transform", help="rebuild staging + warehouse with dbt (UC-08)")
+    trf.add_argument("--no-prefect", action="store_true")
+    trf.add_argument("--verbose", action="store_true", help="show every model and test")
+    trf.set_defaults(func=cmd_transform)
+
+    trs = sub.add_parser("transforms", help="show recent transform (dbt) runs")
+    trs.add_argument("--limit", type=int, default=10)
+    trs.set_defaults(func=cmd_transforms)
 
     val = sub.add_parser("validate", help="validate ingested data (UC-05)")
     val.add_argument("source")

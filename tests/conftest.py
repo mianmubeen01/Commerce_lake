@@ -50,15 +50,27 @@ def engine():
     eng.dispose()
 
 
-@pytest.fixture
-def db(engine):
-    """Empty all CommerceLake tables before each integration test."""
+def empty_all_tables(engine) -> None:
+    """Empty every table the pipeline writes (dbt rebuilds its own tables)."""
     raw = ", ".join(f"raw.{name}" for name in DATASETS)
     with engine.begin() as conn:
         conn.execute(text(
             f"TRUNCATE {raw}, quarantine.records, meta.quality_results, "
-            "meta.validation_runs, meta.checkpoints, meta.pipeline_runs, meta.sources "
+            "meta.validation_runs, meta.checkpoints, meta.pipeline_runs, meta.sources, "
+            "meta.transform_runs "
             "RESTART IDENTITY CASCADE"))
+
+
+@pytest.fixture(scope="session")
+def clean_tables():
+    """The cleanup function itself, for fixtures that are not per-test (scope="module")."""
+    return empty_all_tables
+
+
+@pytest.fixture
+def db(engine):
+    """Empty all CommerceLake tables before each integration test."""
+    empty_all_tables(engine)
     return engine
 
 
