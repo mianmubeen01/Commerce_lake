@@ -1,0 +1,50 @@
+version: 2
+
+# Staging: one clean row per business key. Tests here prove the dedupe worked.
+models:
+  - name: stg_products
+    description: One row per product (latest valid version), with real types.
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+      - name: price
+        data_tests: [not_null]
+
+  - name: stg_customers
+    description: One row per customer (latest valid version).
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+
+  - name: stg_orders
+    description: One row per order. Raw keeps every version; this keeps the latest.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [pending, processing, completed, cancelled]
+
+  - name: stg_order_items
+    columns:
+      - name: order_item_id
+        data_tests: [unique, not_null]
+
+  - name: stg_payments
+    columns:
+      - name: payment_id
+        data_tests: [unique, not_null]
+
+  - name: stg_refunds
+    columns:
+      - name: refund_id
+        data_tests: [unique, not_null]
+
+  - name: stg_inventory
+    description: One row per product per snapshot date.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [product_id, snapshot_date]

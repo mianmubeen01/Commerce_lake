@@ -1,0 +1,26 @@
+version: 2
+
+# Tables written by the Python pipeline (not by dbt). dbt only reads them.
+sources:
+  - name: raw
+    schema: raw
+    description: Records exactly as received, one table per dataset (append-only).
+    tables:
+      - name: products
+      - name: customers
+      - name: orders
+      - name: order_items
+      - name: payments
+      - name: refunds
+      - name: inventory
+
+  - name: meta
+    schema: meta
+    tables:
+      - name: sources
+      - name: validation_runs
+
+  - name: quarantine
+    schema: quarantine
+    tables:
+      - name: records

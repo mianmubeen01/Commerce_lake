@@ -186,6 +186,28 @@ class QuarantineRecord(Base):
         DateTime(timezone=True), server_default=func.now())
 
 
+class TransformRun(Base):
+    """One `dbt build` (staging + warehouse models and their tests)."""
+
+    __tablename__ = "transform_runs"
+    __table_args__ = (
+        CheckConstraint(f"status IN {RUN_STATUSES}", name="status"),
+        {"schema": "meta"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    status: Mapped[str] = mapped_column(String(20), server_default="running")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    models_built: Mapped[int] = mapped_column(Integer, server_default="0")
+    tests_passed: Mapped[int] = mapped_column(Integer, server_default="0")
+    tests_failed: Mapped[int] = mapped_column(Integer, server_default="0")
+    warnings: Mapped[int] = mapped_column(Integer, server_default="0")
+    error_message: Mapped[str | None] = mapped_column(Text)
+    prefect_flow_run_id: Mapped[str | None] = mapped_column(String(64))
+
+
 def _raw_table(dataset: str) -> Table:
     """Every raw table has the same shape. The record itself is in `payload`."""
     return Table(

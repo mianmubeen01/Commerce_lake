@@ -1,0 +1,31 @@
+# dbt project: turns valid raw data into staging tables and warehouse tables.
+#   make transform   ->  dbt build (run every model + every test, in dependency order)
+name: commercelake
+version: "1.0.0"
+config-version: 2
+profile: commercelake
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: target
+log-path: logs
+clean-targets: [target, logs]
+
+vars:
+  # The calendar (dim_date) covers this range. Generated data starts in 2024.
+  calendar_start: "2024-01-01"
+  calendar_end: "2027-12-31"
+
+models:
+  commercelake:
+    staging:
+      +schema: staging
+      # Tables, not views: views over JSON hide the real row counts from Postgres,
+      # which then picks very slow join plans (measured: 19 s instead of < 1 s).
+      +materialized: table
+      +post-hook: "analyze {{ this }}"   # give the query planner real row counts
+    warehouse:
+      +schema: warehouse
+      +materialized: table    # what dashboards query: must be fast
+      +post-hook: "analyze {{ this }}"

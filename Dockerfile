@@ -18,6 +18,7 @@ RUN mkdir -p src/commercelake && touch src/commercelake/__init__.py \
 COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
+COPY dbt ./dbt
 
 EXPOSE 8000
 CMD ["uvicorn", "commercelake.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
