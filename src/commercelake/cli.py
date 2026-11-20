@@ -16,7 +16,7 @@
   quarantine [--dataset orders] [--limit 20]
   schedule SOURCE [--every-minutes 60]
 
-The API endpoints (Day 5) will call the same functions as this CLI.
+The API (api/routers/) calls the same functions as this CLI.
 """
 
 from __future__ import annotations

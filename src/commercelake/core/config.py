@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     postgres_host: str = "localhost"
     postgres_port: int = 5432
 
+    # Password of the read-only database role used by the API's SQL endpoint
+    # (created by migration 0005). Not needed by the pipeline itself.
+    reader_password: SecretStr | None = None
+
     app_env: str = "local"
     log_level: str = "INFO"
 
@@ -34,3 +38,19 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Read settings once and reuse them (lru_cache = remember the result)."""
     return Settings()
+
+
+class ApiSettings(BaseSettings):
+    """API-only settings. Separate from Settings so the API's auth and CORS never
+    need the database settings (and unit tests can import the app without them)."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    admin_api_key: SecretStr | None = None
+    viewer_api_key: SecretStr | None = None
+    frontend_origin: str = "http://localhost:3001"
+
+
+@lru_cache
+def get_api_settings() -> ApiSettings:
+    return ApiSettings()
