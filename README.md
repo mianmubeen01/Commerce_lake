@@ -4,8 +4,9 @@ An e-commerce data engineering platform (portfolio project). It brings in shop d
 (orders, customers, products, payments), checks and cleans it, stores it in a
 warehouse, and shows it on dashboards.
 
-> Status: **Step 6 – warehouse.** Data is loaded, validated and turned by dbt into clean
-> staging tables and a star-schema warehouse, tested on every build.
+> Status: **Step 7 – backend API.** Data is loaded, validated and turned by dbt into a
+> tested star-schema warehouse. Everything can be done through a REST API with
+> viewer/admin keys, including read-only SQL and CSV export on the warehouse.
 
 ## What runs
 
@@ -38,7 +39,9 @@ make pipeline             # incremental load + validate + transform (what the sc
 ```
 
 **Upgrading an existing `.env`:** copy any new lines from `.env.example` into your
-`.env` (Step 3: `SHOP_API_KEY`, `MOCK_API_*`; Step 5: `MOCK_API_AS_OF`, `SCHEDULE_*`).
+`.env` (Step 3: `SHOP_API_KEY`, `MOCK_API_*`; Step 5: `MOCK_API_AS_OF`, `SCHEDULE_*`;
+Step 7: `ADMIN_API_KEY`, `VIEWER_API_KEY`, `READER_PASSWORD`, `FRONTEND_ORIGIN`).
+`make keys` prints fresh random values.
 
 Metabase takes about 1 minute to start the first time.
 
@@ -230,6 +233,64 @@ Useful: `make transform` (quiet, one summary line), `docker compose exec api pyt
 commercelake.cli transform --verbose` (every model and test), `make dbt ARGS="test --select
 fact_orders"` (any dbt command).
 
+## Backend API (Step 7)
+
+Swagger docs: http://localhost:8000/docs (click **Authorize** and paste a key).
+The routers call the same functions as the CLI; there is no business logic in them.
+
+**Roles.** Send `X-API-Key: <key>`. `VIEWER_API_KEY` can call every GET endpoint;
+`ADMIN_API_KEY` can do everything. No key or a wrong key → 401, viewer on an admin
+endpoint → 403. If no keys are configured, every endpoint except `/health` answers 503:
+the API is closed by default, never open.
+
+| Method | Path | Role | What |
+|---|---|---|---|
+| GET | `/health` | public | database + schemas OK |
+| GET / POST | `/sources` | viewer / admin | list (secrets hidden) / register |
+| POST | `/sources/{name}/test` | admin | connection test |
+| GET | `/runs`, `/runs/{id}` | viewer | pipeline runs (filters: source, dataset, status) + validation |
+| POST | `/runs/{id}/retry` | admin | retry a failed run (waits for the result) |
+| GET | `/checkpoints`, `/freshness` | viewer | incremental bookmarks, data age |
+| GET | `/validation-runs`, `/quality/results` | viewer | data quality |
+| GET | `/quarantine` | viewer | bad records + reasons (raw payload only for admin: personal data) |
+| POST | `/pipeline/run` | admin | load (+ validate + transform) in the background → 202 |
+| POST | `/transform` | admin | dbt build in the background → 202 |
+| GET | `/transform-runs` | viewer | dbt builds |
+| GET | `/warehouse/tables` | viewer | staging + warehouse tables and columns |
+| POST | `/warehouse/query` | viewer | one read-only SELECT, JSON or CSV |
+| GET | `/warehouse/export/{schema}/{table}.csv` | viewer | table download (max 100,000 rows) |
+
+Lists take `?limit=` (default 50, max 500) and `?offset=`, newest first.
+
+```bash
+A="X-API-Key: $(grep ^ADMIN_API_KEY .env | cut -d= -f2)"
+V="X-API-Key: $(grep ^VIEWER_API_KEY .env | cut -d= -f2)"
+curl -s -X POST localhost:8000/pipeline/run -H "$A" -H 'Content-Type: application/json' \
+  -d '{"source": "shop_csv", "mode": "incremental"}'
+curl -s "localhost:8000/runs?limit=7" -H "$V"
+curl -s -X POST localhost:8000/warehouse/query -H "$V" -H 'Content-Type: application/json' \
+  -d '{"sql": "select status, count(*), sum(net_revenue) from fact_orders group by 1"}'
+curl -s -OJ localhost:8000/warehouse/export/warehouse/fact_orders.csv -H "$V"
+```
+
+**Why the SQL endpoint uses its own database role.** The app's database user is a
+superuser. "Read-only mode" does not stop a superuser from reading server files
+(`pg_read_file`) or personal data in `raw`, and `SET ROLE` can be undone with
+`set_config()`. So queries run as `commercelake_reader` (migration 0005, own connection
+pool): it can only `SELECT` from `staging` and `warehouse`, it is read-only by default, it
+cannot create temp tables, and it stops queries after 5 seconds. Default privileges keep
+dbt's rebuilt tables readable. The text checks (one statement, starts with SELECT/WITH)
+only give friendlier errors; the role is the real protection, and the tests attack it
+directly.
+
+**Known limitations.** Background jobs use FastAPI `BackgroundTasks`: if the API restarts
+during a job, the job stops and its run row stays `running`. A real queue (Celery, or
+Prefect deployments) would fix that. API-started runs are recorded in `meta.*` but do not
+show in the Prefect UI. A retry does not rebuild the warehouse; call `POST /transform`
+after it. The SQL check refuses any `;` inside the query, even one inside a text value.
+Migration 0005 sets the reader's password once. If you change `READER_PASSWORD` later, run
+`docker compose exec api sh -c "alembic downgrade 0004 && alembic upgrade head"`.
+
 ## Tests
 
 ```bash
@@ -244,7 +305,7 @@ Database tests are skipped automatically if Postgres is not running.
 
 ```
 src/commercelake/
-  api/         FastAPI app
+  api/         FastAPI app: main.py, deps.py (roles, databases), schemas.py, routers/
   core/        settings, DB, models, datasets, sources, security helpers
   connectors/  CSV and API connectors (one shared interface)
   validation/  rules (contracts per dataset) + the engine that applies them
