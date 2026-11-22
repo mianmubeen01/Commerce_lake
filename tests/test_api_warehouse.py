@@ -17,36 +17,35 @@ from sqlalchemy.exc import DBAPIError
 from commercelake.api.deps import db_engine, reader_engine
 from commercelake.api.main import app
 from commercelake.api.routers.warehouse import QueryRejected, check_sql
-from commercelake.core.config import ApiSettings, get_api_settings, get_settings
+from commercelake.core.config import get_api_settings, get_settings
 from commercelake.core.db import ReaderNotConfigured, reader_engine_for
 from commercelake.generator.__main__ import main as generate_files
 
-ADMIN = {"X-API-Key": "test-admin-key"}
-VIEWER = {"X-API-Key": "test-viewer-key"}
 SIZE = ["--orders", "300", "--customers", "150", "--products", "60"]
 
 
 @pytest.fixture(scope="module")
-def client(engine, clean_tables, tmp_path_factory):
+def client(engine, clean_tables, tmp_path_factory, authkit):
     """Register -> test -> pipeline + transform, all through the API. Once per module."""
     clean_tables(engine)
     reader = reader_engine_for(engine, get_settings().reader_password.get_secret_value())
     app.dependency_overrides[db_engine] = lambda: engine
     app.dependency_overrides[reader_engine] = lambda: reader
-    app.dependency_overrides[get_api_settings] = lambda: ApiSettings(
-        admin_api_key="test-admin-key", viewer_api_key="test-viewer-key")
+    app.dependency_overrides[get_api_settings] = lambda: authkit.settings()
     folder = tmp_path_factory.mktemp("shop")
     generate_files(["--out", str(folder), *SIZE])
     c = TestClient(app)
+    h = authkit.Headers(c, engine)
+    c.viewer = h.viewer          # most tests here act as a viewer
     with pytest.MonkeyPatch.context() as mp:
         mp.chdir(tmp_path_factory.mktemp("work"))   # landing files go here, not the repo
-        c.post("/sources", headers=ADMIN, json={
+        c.post("/sources", headers=h.admin, json={
             "name": "shop_csv", "source_type": "csv", "config": {"path": str(folder)}})
-        c.post("/sources/shop_csv/test", headers=ADMIN)
-        started = c.post("/pipeline/run", headers=ADMIN,
+        c.post("/sources/shop_csv/test", headers=h.operator)
+        started = c.post("/pipeline/run", headers=h.operator,
                          json={"source": "shop_csv", "mode": "historical"})
         assert started.status_code == 202
-    [build] = c.get("/transform-runs", headers=VIEWER).json()
+    [build] = c.get("/transform-runs", headers=h.viewer).json()
     assert build["status"] == "success", build
     yield c
     app.dependency_overrides.clear()
@@ -54,7 +53,7 @@ def client(engine, clean_tables, tmp_path_factory):
 
 
 def query(client, sql, **extra):
-    return client.post("/warehouse/query", headers=VIEWER, json={"sql": sql, **extra})
+    return client.post("/warehouse/query", headers=client.viewer, json={"sql": sql, **extra})
 
 
 def refused(response, *words):
@@ -66,7 +65,7 @@ def refused(response, *words):
 
 # ------------------------------------------------------------------ it works
 def test_tables_lists_only_staging_and_warehouse(client):
-    tables = client.get("/warehouse/tables", headers=VIEWER).json()
+    tables = client.get("/warehouse/tables", headers=client.viewer).json()
     names = {(t["schema_name"], t["table"]) for t in tables}
     assert ("warehouse", "fact_orders") in names and ("staging", "stg_orders") in names
     assert {s for s, _ in names} == {"staging", "warehouse"}
@@ -207,13 +206,13 @@ def test_check_sql(sql, ok):
 
 # ------------------------------------------------------------------ CSV export
 def test_export_a_table(client):
-    response = client.get("/warehouse/export/warehouse/fact_orders.csv", headers=VIEWER)
+    response = client.get("/warehouse/export/warehouse/fact_orders.csv", headers=client.viewer)
     assert response.status_code == 200
     assert response.headers["content-disposition"] == 'attachment; filename="fact_orders.csv"'
     lines = list(csv.reader(io.StringIO(response.text)))
     assert lines[0][0] == "order_id" and len(lines) == 301        # header + 300 orders
 
-    limited = client.get("/warehouse/export/warehouse/fact_orders.csv", headers=VIEWER,
+    limited = client.get("/warehouse/export/warehouse/fact_orders.csv", headers=client.viewer,
                          params={"limit": 10})
     assert len(limited.text.strip().splitlines()) == 11
 
@@ -226,7 +225,7 @@ def test_export_a_table(client):
     "/warehouse/export/warehouse/fact_orders%22%20--.csv",
 ])
 def test_export_refuses_unknown_or_private_tables(client, path):
-    assert client.get(path, headers=VIEWER).status_code == 404
+    assert client.get(path, headers=client.viewer).status_code == 404
 
 
 def test_reader_not_configured_is_503(client, monkeypatch):
@@ -236,7 +235,7 @@ def test_reader_not_configured_is_503(client, monkeypatch):
     monkeypatch.setattr("commercelake.api.deps.get_reader_engine", not_configured)
     saved = app.dependency_overrides.pop(reader_engine)
     try:
-        response = client.get("/warehouse/tables", headers=VIEWER)
+        response = client.get("/warehouse/tables", headers=client.viewer)
     finally:
         app.dependency_overrides[reader_engine] = saved
     assert response.status_code == 503

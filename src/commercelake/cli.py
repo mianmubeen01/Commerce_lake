@@ -15,6 +15,8 @@
   quality [--limit 20] | quality --run VALIDATION_RUN_ID
   quarantine [--dataset orders] [--limit 20]
   schedule SOURCE [--every-minutes 60]
+  create-admin --email EMAIL --name NAME     (asks for the password)
+  users
 
 The API (api/routers/) calls the same functions as this CLI.
 """
@@ -22,12 +24,15 @@ The API (api/routers/) calls the same functions as this CLI.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from commercelake.core.auth import UserError, create_user
 from commercelake.core.datasets import DATASETS
 from commercelake.core.db import get_engine
 from commercelake.core.models import (
@@ -37,6 +42,7 @@ from commercelake.core.models import (
     QuarantineRecord,
     Source,
     TransformRun,
+    User,
     ValidationRun,
 )
 from commercelake.core.sources import SourceError, list_sources, register_source, test_source
@@ -280,6 +286,31 @@ def cmd_quarantine(args) -> int:
     return 0
 
 
+def cmd_create_admin(args) -> int:
+    """The first admin (or a rescue admin). Needs shell access to the server, which
+    is the point: nobody can become admin through the API without an admin."""
+    password = os.environ.get("ADMIN_PASSWORD")
+    if not password:
+        password = getpass.getpass("Password (12+ characters): ")
+        if password != getpass.getpass("Same password again: "):
+            print("Error: the passwords are different", file=sys.stderr)
+            return 1
+    with Session(get_engine()) as session:
+        user = create_user(session, email=args.email, full_name=args.name, role="admin",
+                           password=password, must_change_password=False)
+        print(f"OK  admin {user.email} created (id {user.id})")
+    return 0
+
+
+def cmd_users(args) -> int:
+    with Session(get_engine()) as session:
+        _table([[u.id, u.email, u.full_name, u.role, u.is_active, u.must_change_password,
+                 u.last_login_at and u.last_login_at.strftime("%Y-%m-%d %H:%M")]
+                for u in session.scalars(select(User).order_by(User.id))],
+               ["ID", "EMAIL", "NAME", "ROLE", "ACTIVE", "MUST_CHANGE_PW", "LAST_LOGIN"])
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="commercelake", description="CommerceLake command line")
     sub = p.add_subparsers(dest="command", required=True)
@@ -354,6 +385,14 @@ def build_parser() -> argparse.ArgumentParser:
     sch.add_argument("source")
     sch.add_argument("--every-minutes", type=int, default=60)
     sch.set_defaults(func=cmd_schedule)
+
+    adm = sub.add_parser("create-admin", help="create an admin user (asks for the password)")
+    adm.add_argument("--email", required=True)
+    adm.add_argument("--name", required=True)
+    adm.set_defaults(func=cmd_create_admin)
+
+    usr = sub.add_parser("users", help="list users and their roles")
+    usr.set_defaults(func=cmd_users)
     return p
 
 
@@ -361,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except SourceError as exc:  
+    except (SourceError, UserError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

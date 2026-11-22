@@ -6,7 +6,7 @@ warehouse, and shows it on dashboards.
 
 > Status: **Step 7 – backend API.** Data is loaded, validated and turned by dbt into a
 > tested star-schema warehouse. Everything can be done through a REST API with
-> viewer/admin keys, including read-only SQL and CSV export on the warehouse.
+> user logins and roles (viewer, operator, admin), including read-only SQL and CSV export on the warehouse.
 
 ## What runs
 
@@ -23,9 +23,10 @@ warehouse, and shows it on dashboards.
 Needs: Docker (with Compose), Make.
 
 ```bash
-cp .env.example .env      # then change POSTGRES_PASSWORD
+cp .env.example .env      # then change the passwords; `make keys` makes JWT_SECRET
 make up                   # build and start everything
 make health               # -> {"status":"ok","database":"ok"}
+make admin EMAIL=you@example.com NAME="Your Name"   # first admin (asks for a password)
 make data                 # create the fake shop data
 make sources              # register + test the CSV and API sources
 make ingest               # load all datasets from CSV into raw + validate (via Prefect)
@@ -40,8 +41,8 @@ make pipeline             # incremental load + validate + transform (what the sc
 
 **Upgrading an existing `.env`:** copy any new lines from `.env.example` into your
 `.env` (Step 3: `SHOP_API_KEY`, `MOCK_API_*`; Step 5: `MOCK_API_AS_OF`, `SCHEDULE_*`;
-Step 7: `ADMIN_API_KEY`, `VIEWER_API_KEY`, `READER_PASSWORD`, `FRONTEND_ORIGIN`).
-`make keys` prints fresh random values.
+Step 7: `JWT_SECRET`, `ACCESS_TOKEN_MINUTES`, `REFRESH_TOKEN_DAYS`, `COOKIE_SECURE`,
+`READER_PASSWORD`, `FRONTEND_ORIGIN`). `make keys` prints fresh random values.
 
 Metabase takes about 1 minute to start the first time.
 
@@ -235,26 +236,56 @@ fact_orders"` (any dbt command).
 
 ## Backend API (Step 7)
 
-Swagger docs: http://localhost:8000/docs (click **Authorize** and paste a key).
-The routers call the same functions as the CLI; there is no business logic in them.
+Swagger docs: http://localhost:8000/docs (log in with `POST /auth/login`, then click
+**Authorize** and paste the `access_token`). The routers call the same functions as the
+CLI; there is no business logic in them.
 
-**Roles.** Send `X-API-Key: <key>`. `VIEWER_API_KEY` can call every GET endpoint;
-`ADMIN_API_KEY` can do everything. No key or a wrong key → 401, viewer on an admin
-endpoint → 403. If no keys are configured, every endpoint except `/health` answers 503:
-the API is closed by default, never open.
+**Users and roles.** Everyone logs in with their own account (email + password).
+
+| Role | Can |
+|---|---|
+| viewer | read everything (runs, quality, warehouse SQL, CSV export) |
+| operator | + test sources, start pipelines, retry, transform |
+| admin | + register sources, see raw quarantine data, manage users and roles |
+
+First admin: `make admin EMAIL=you@example.com NAME="Your Name"` (asks for the password).
+After that, admins create users in the API: the server makes a temporary password,
+shown once, and the user must change it at first login.
+
+**How login works.**
+- `POST /auth/login` → a JWT **access token** (15 min) in the body + a **refresh
+  token** (7 days) in an `httpOnly`, `SameSite=Strict` cookie that only `/auth/*` gets.
+  Send `Authorization: Bearer <access token>`; get a new one with `POST /auth/refresh`.
+- Passwords: Argon2id hashes only, 12+ characters. 5 wrong tries lock the account for
+  15 minutes. "Unknown email" and "wrong password" give the same answer.
+- The role is read from the **database** on every request (the token holds only the
+  user id and a version). So a role change works on the next request, and
+  deactivation, password change or password reset end all the user's logins at once.
+- Refresh tokens are stored as SHA-256 hashes and replaced on every use. If an old one
+  is used again (someone copied it), that whole login is ended.
+- An admin cannot change their own role or deactivate themselves, and the last active
+  admin cannot be removed. Every change is in `meta.audit_log` (`GET /audit-log`).
+- Fail closed: without a `JWT_SECRET` of 32+ characters, login and every protected
+  endpoint answer 503.
 
 | Method | Path | Role | What |
 |---|---|---|---|
 | GET | `/health` | public | database + schemas OK |
+| POST | `/auth/login`, `/auth/refresh`, `/auth/logout` | public | sessions |
+| GET / POST | `/auth/me`, `/auth/change-password` | logged in | own account |
+| GET / POST | `/users` | admin | list / create (returns a temporary password) |
+| PATCH | `/users/{id}` | admin | change `role` and/or `is_active` |
+| POST | `/users/{id}/reset-password` | admin | new temporary password |
+| GET | `/audit-log` | admin | who changed what |
 | GET / POST | `/sources` | viewer / admin | list (secrets hidden) / register |
-| POST | `/sources/{name}/test` | admin | connection test |
+| POST | `/sources/{name}/test` | operator | connection test |
 | GET | `/runs`, `/runs/{id}` | viewer | pipeline runs (filters: source, dataset, status) + validation |
-| POST | `/runs/{id}/retry` | admin | retry a failed run (waits for the result) |
+| POST | `/runs/{id}/retry` | operator | retry a failed run (waits for the result) |
 | GET | `/checkpoints`, `/freshness` | viewer | incremental bookmarks, data age |
 | GET | `/validation-runs`, `/quality/results` | viewer | data quality |
 | GET | `/quarantine` | viewer | bad records + reasons (raw payload only for admin: personal data) |
-| POST | `/pipeline/run` | admin | load (+ validate + transform) in the background → 202 |
-| POST | `/transform` | admin | dbt build in the background → 202 |
+| POST | `/pipeline/run` | operator | load (+ validate + transform) in the background → 202 |
+| POST | `/transform` | operator | dbt build in the background → 202 |
 | GET | `/transform-runs` | viewer | dbt builds |
 | GET | `/warehouse/tables` | viewer | staging + warehouse tables and columns |
 | POST | `/warehouse/query` | viewer | one read-only SELECT, JSON or CSV |
@@ -263,14 +294,19 @@ the API is closed by default, never open.
 Lists take `?limit=` (default 50, max 500) and `?offset=`, newest first.
 
 ```bash
-A="X-API-Key: $(grep ^ADMIN_API_KEY .env | cut -d= -f2)"
-V="X-API-Key: $(grep ^VIEWER_API_KEY .env | cut -d= -f2)"
+TOKEN=$(curl -s -X POST localhost:8000/auth/login -H 'Content-Type: application/json' \
+  -d '{"email": "you@example.com", "password": "..."}' | python3 -c \
+  "import json,sys; print(json.load(sys.stdin)['access_token'])")
+A="Authorization: Bearer $TOKEN"
+curl -s -X POST localhost:8000/users -H "$A" -H 'Content-Type: application/json' \
+  -d '{"email": "ana@example.com", "full_name": "Ana Tamm", "role": "operator"}'
+curl -s -X PATCH localhost:8000/users/2 -H "$A" -H 'Content-Type: application/json' \
+  -d '{"role": "viewer"}'
 curl -s -X POST localhost:8000/pipeline/run -H "$A" -H 'Content-Type: application/json' \
   -d '{"source": "shop_csv", "mode": "incremental"}'
-curl -s "localhost:8000/runs?limit=7" -H "$V"
-curl -s -X POST localhost:8000/warehouse/query -H "$V" -H 'Content-Type: application/json' \
+curl -s -X POST localhost:8000/warehouse/query -H "$A" -H 'Content-Type: application/json' \
   -d '{"sql": "select status, count(*), sum(net_revenue) from fact_orders group by 1"}'
-curl -s -OJ localhost:8000/warehouse/export/warehouse/fact_orders.csv -H "$V"
+curl -s -OJ localhost:8000/warehouse/export/warehouse/fact_orders.csv -H "$A"
 ```
 
 **Why the SQL endpoint uses its own database role.** The app's database user is a
@@ -283,7 +319,9 @@ dbt's rebuilt tables readable. The text checks (one statement, starts with SELEC
 only give friendlier errors; the role is the real protection, and the tests attack it
 directly.
 
-**Known limitations.** Background jobs use FastAPI `BackgroundTasks`: if the API restarts
+**Known limitations.** Logout ends the refresh token; an access token already handed
+out still works until it expires (max 15 minutes). Login attempts are limited per
+account, not per IP address. Background jobs use FastAPI `BackgroundTasks`: if the API restarts
 during a job, the job stops and its run row stays `running`. A real queue (Celery, or
 Prefect deployments) would fix that. API-started runs are recorded in `meta.*` but do not
 show in the Prefect UI. A retry does not rebuild the warehouse; call `POST /transform`

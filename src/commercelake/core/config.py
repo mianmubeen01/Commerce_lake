@@ -46,8 +46,12 @@ class ApiSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    admin_api_key: SecretStr | None = None
-    viewer_api_key: SecretStr | None = None
+    jwt_secret: SecretStr | None = None
+    access_token_minutes: int = 15
+    refresh_token_days: int = 7
+    # Send the refresh cookie only over HTTPS. Must be true in production;
+    # false only for http://localhost.
+    cookie_secure: bool = False
     frontend_origin: str = "http://localhost:3001"
 
 

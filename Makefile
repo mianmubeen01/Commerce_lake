@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users
 
 help:           
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -92,8 +92,14 @@ quarantine:
 		$(if $(DATASET),--dataset $(DATASET)) --limit 30
 
 keys:
-	@for n in ADMIN_API_KEY VIEWER_API_KEY READER_PASSWORD; do \
-		echo "$$n=$$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"; done
+	@for n in JWT_SECRET READER_PASSWORD; do \
+		echo "$$n=$$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"; done
+
+admin:
+	docker compose exec api python -m commercelake.cli create-admin --email $(EMAIL) --name "$(or $(NAME),Admin)"
+
+users:
+	docker compose exec api python -m commercelake.cli users
 
 test:            
 	pytest -q

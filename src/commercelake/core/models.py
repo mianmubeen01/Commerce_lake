@@ -14,6 +14,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -206,6 +207,75 @@ class TransformRun(Base):
     warnings: Mapped[int] = mapped_column(Integer, server_default="0")
     error_message: Mapped[str | None] = mapped_column(Text)
     prefect_flow_run_id: Mapped[str | None] = mapped_column(String(64))
+
+
+ROLES = ("admin", "operator", "viewer")
+
+
+class User(Base):
+    """A person who can log in. Only an Argon2 HASH of the password is stored."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(f"role IN {ROLES}", name="role"),
+        # Emails are saved lower-case, so this also stops "Ana@x.com" next to "ana@x.com".
+        CheckConstraint("email = lower(email)", name="email_lower"),
+        {"schema": "meta"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    full_name: Mapped[str] = mapped_column(String(200))
+    password_hash: Mapped[str] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(String(20))
+    is_active: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    must_change_password: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    token_version: Mapped[int] = mapped_column(Integer, server_default="0")
+    failed_logins: Mapped[int] = mapped_column(Integer, server_default="0")
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by_id: Mapped[int | None] = mapped_column(ForeignKey("meta.users.id"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+
+
+class RefreshToken(Base):
+    """One refresh token. Only its SHA-256 is stored, so a database leak gives no
+    usable tokens. Every refresh replaces the token; tokens of one login share a
+    family_id, so a reused (stolen) token can end the whole login at once."""
+
+    __tablename__ = "refresh_tokens"
+    __table_args__ = (
+        Index("ix_refresh_tokens_user_id", "user_id"),
+        Index("ix_refresh_tokens_family_id", "family_id"),
+        {"schema": "meta"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("meta.users.id", ondelete="CASCADE"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    family_id: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuditLog(Base):
+    """Who did what to whom: user management and security events."""
+
+    __tablename__ = "audit_log"
+    __table_args__ = ({"schema": "meta"},)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("meta.users.id"))
+    action: Mapped[str] = mapped_column(String(50))
+    target_user_id: Mapped[int | None] = mapped_column(ForeignKey("meta.users.id"))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default="{}")
 
 
 def _raw_table(dataset: str) -> Table:

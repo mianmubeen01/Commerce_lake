@@ -50,7 +50,7 @@ def list_quality_results(session: DbSession, _: Viewer, page: Page,
 
 
 @router.get("/quarantine", response_model=list[QuarantineOut])
-def list_quarantine(session: DbSession, role: Viewer, page: Page,
+def list_quarantine(session: DbSession, user: Viewer, page: Page,
                     dataset: str | None = None,
                     validation_run_id: int | None = None) -> list[QuarantineOut]:
     """Records that failed validation, with every reason. The raw payload is
@@ -65,7 +65,7 @@ def list_quarantine(session: DbSession, role: Viewer, page: Page,
     out = []
     for record, name in rows:
         data = columns_of(record, source=name)
-        if role != "admin":
+        if user.role != "admin":
             data["payload"] = None
         out.append(QuarantineOut.model_validate(data))
     return out
