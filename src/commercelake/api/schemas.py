@@ -186,3 +186,63 @@ class QueryOut(BaseModel):
 def columns_of(obj: Any, **extra: Any) -> dict[str, Any]:
     """A database row as a dict (all its columns), plus extra fields like `source`."""
     return {c.key: getattr(obj, c.key) for c in obj.__table__.columns} | extra
+
+
+# ---- auth + users -----------------------------------------------------------------
+class LoginIn(BaseModel):
+    email: str = Field(max_length=254, examples=["admin@example.com"])
+    password: str = Field(max_length=128)
+
+
+class UserOut(Out):
+    id: int
+    email: str
+    full_name: str
+    role: str
+    is_active: bool
+    must_change_password: bool
+    locked_until: datetime | None
+    last_login_at: datetime | None
+    created_at: datetime
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int = Field(description="Seconds until the access token expires")
+    user: UserOut
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(max_length=128)
+    new_password: str = Field(max_length=128)
+
+
+class UserCreateIn(BaseModel):
+    email: str = Field(max_length=254, examples=["ana@example.com"])
+    full_name: str = Field(max_length=200, examples=["Ana Tamm"])
+    role: Literal["admin", "operator", "viewer"] = "viewer"
+
+
+class UserUpdateIn(BaseModel):
+    role: Literal["admin", "operator", "viewer"] | None = None
+    is_active: bool | None = None
+
+
+class NewUserOut(BaseModel):
+    user: UserOut
+    temporary_password: str = Field(description="Shown ONCE. Give it to the user safely; "
+                                                "they must change it at first login.")
+
+
+class TemporaryPasswordOut(BaseModel):
+    temporary_password: str
+
+
+class AuditOut(Out):
+    id: int
+    at: datetime
+    actor_user_id: int | None
+    action: str
+    target_user_id: int | None
+    details: dict[str, Any]

@@ -9,7 +9,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from commercelake.api.routers import pipeline, quality, runs, sources, warehouse
+from commercelake.api.routers import auth, pipeline, quality, runs, sources, users, warehouse
+from commercelake.core.auth import AuthError, NotAllowed, UserError, UserExists, UserNotFound
 from commercelake.core.config import get_api_settings
 from commercelake.core.db import get_session
 from commercelake.core.security import safe_error_message
@@ -27,20 +28,29 @@ app = FastAPI(title="CommerceLake API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[get_api_settings().frontend_origin],
-    allow_methods=["GET", "POST"],
-    allow_headers=["X-API-Key", "Content-Type"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
-for module in (sources, runs, quality, pipeline, warehouse):
+for module in (auth, users, sources, runs, quality, pipeline, warehouse):
     app.include_router(module.router)
 
 ERROR_STATUS = {SourceNotFound: 404, DuplicateSource: 409, InvalidSourceConfig: 422}
 
 
+ERROR_STATUS |= {AuthError: 401, NotAllowed: 403, UserNotFound: 404, UserExists: 409}
+
+
 @app.exception_handler(SourceError)
-def source_error(_: Request, exc: SourceError) -> JSONResponse:
+@app.exception_handler(AuthError)
+@app.exception_handler(NotAllowed)
+@app.exception_handler(UserError)
+def domain_error(_: Request, exc: Exception) -> JSONResponse:
     code = next((c for kind, c in ERROR_STATUS.items() if isinstance(exc, kind)), 400)
-    return JSONResponse(status_code=code, content={"detail": safe_error_message(exc)})
+    headers = {"WWW-Authenticate": "Bearer"} if code == 401 else None
+    return JSONResponse(status_code=code, content={"detail": safe_error_message(exc)},
+                        headers=headers)
 
 # The data layers we expect the database init script to have created.
 EXPECTED_SCHEMAS = {"meta", "raw", "quarantine", "staging", "warehouse"}

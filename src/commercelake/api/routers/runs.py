@@ -8,7 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
-from commercelake.api.deps import Admin, DbEngine, DbSession, Page, Viewer
+from commercelake.api.deps import DbEngine, DbSession, Operator, Page, Viewer
 from commercelake.api.schemas import (
     CheckpointOut,
     DatasetResultOut,
@@ -55,7 +55,7 @@ def get_run(run_id: int, session: DbSession, _: Viewer) -> RunDetailOut:
 
 
 @router.post("/runs/{run_id}/retry", response_model=DatasetResultOut)
-def retry(run_id: int, session: DbSession, engine: DbEngine, _: Admin) -> DatasetResultOut:
+def retry(run_id: int, session: DbSession, engine: DbEngine, _: Operator) -> DatasetResultOut:
     """Run a failed ingestion again (one dataset, so it runs while you wait)."""
     if session.get(PipelineRun, run_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No pipeline run with id {run_id}")

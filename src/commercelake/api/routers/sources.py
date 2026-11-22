@@ -1,4 +1,4 @@
-"""Sources: register, list and test (UC-01, UC-02). Same functions as the CLI."""
+"""Sources: register (admin), test (operator) and list (UC-01, UC-02). Same functions as the CLI."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, status
 
-from commercelake.api.deps import Admin, DbSession, Viewer
+from commercelake.api.deps import Admin, DbSession, Operator, Viewer
 from commercelake.api.schemas import ConnectionTestOut, SourceIn, SourceOut
 from commercelake.core.models import Source
 from commercelake.core.security import redact
@@ -42,6 +42,6 @@ def add_source(body: SourceIn, session: DbSession, _: Admin) -> SourceOut:
 
 
 @router.post("/{name}/test", response_model=ConnectionTestOut)
-def run_connection_test(name: str, session: DbSession, _: Admin) -> ConnectionTestOut:
+def run_connection_test(name: str, session: DbSession, _: Operator) -> ConnectionTestOut:
     result = test_source(session, name)
     return ConnectionTestOut(ok=result.ok, message=result.message)

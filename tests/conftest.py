@@ -15,6 +15,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
 
 from commercelake.core.config import get_settings
 from commercelake.core.datasets import DATASETS
@@ -57,7 +58,7 @@ def empty_all_tables(engine) -> None:
         conn.execute(text(
             f"TRUNCATE {raw}, quarantine.records, meta.quality_results, "
             "meta.validation_runs, meta.checkpoints, meta.pipeline_runs, meta.sources, "
-            "meta.transform_runs "
+            "meta.transform_runs, meta.refresh_tokens, meta.audit_log, meta.users "
             "RESTART IDENTITY CASCADE"))
 
 
@@ -96,3 +97,49 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if "engine" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.integration)
+
+
+# ---------------------------------------------------------------- API login helpers
+TEST_JWT_SECRET = "test-jwt-secret-" + "x" * 40
+PASSWORD = "Correct-Horse-Battery-9"
+
+
+def api_settings(**changes):
+    from commercelake.core.config import ApiSettings
+
+    return ApiSettings(**({"jwt_secret": TEST_JWT_SECRET} | changes))
+
+
+def make_user(engine, role: str, email: str | None = None, password: str = PASSWORD,
+              must_change_password: bool = False):
+    from commercelake.core.auth import create_user
+
+    with Session(engine, expire_on_commit=False) as s:
+        return create_user(s, email=email or f"{role}@example.com", full_name=role.title(),
+                           role=role, password=password,
+                           must_change_password=must_change_password)
+
+
+def login(client, email: str, password: str = PASSWORD) -> dict[str, str]:
+    """Log in through the API and return the Authorization header."""
+    response = client.post("/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+class Headers:
+    """Authorization headers for one user of each role: h.admin, h.operator, h.viewer."""
+
+    def __init__(self, client, engine) -> None:
+        for role in ("admin", "operator", "viewer"):
+            make_user(engine, role)
+            setattr(self, role, login(client, f"{role}@example.com"))
+
+
+@pytest.fixture(scope="session")
+def authkit():
+    """Login helpers for API tests (tests cannot import from conftest.py)."""
+    import types
+
+    return types.SimpleNamespace(settings=api_settings, make_user=make_user, login=login,
+                                 Headers=Headers, PASSWORD=PASSWORD)

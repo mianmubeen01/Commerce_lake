@@ -1,4 +1,4 @@
-"""Start the pipeline or a transform (admin). They run in the background:
+"""Start the pipeline or a transform (operator or admin). They run in the background:
 the request returns 202 right away and the client follows GET /runs and
 GET /transform-runs, where every step records its own result."""
 
@@ -9,7 +9,7 @@ import logging
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from sqlalchemy import Engine, select
 
-from commercelake.api.deps import Admin, DbEngine, DbSession, Page, Viewer
+from commercelake.api.deps import DbEngine, DbSession, Operator, Page, Viewer
 from commercelake.api.schemas import AcceptedOut, PipelineRunIn, TransformRunOut
 from commercelake.core.checkpoints import get_checkpoint
 from commercelake.core.datasets import DATASETS
@@ -43,8 +43,7 @@ def _transform_job(engine: Engine) -> None:
 @router.post("/pipeline/run", response_model=AcceptedOut,
              status_code=status.HTTP_202_ACCEPTED)
 def start_pipeline(body: PipelineRunIn, tasks: BackgroundTasks, session: DbSession,
-                   engine: DbEngine, _: Admin) -> AcceptedOut:
-    
+                   engine: DbEngine, _: Operator) -> AcceptedOut:
     source = get_source(session, body.source)
     if not source.last_test_ok:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
@@ -71,7 +70,7 @@ def start_pipeline(body: PipelineRunIn, tasks: BackgroundTasks, session: DbSessi
 
 
 @router.post("/transform", response_model=AcceptedOut, status_code=status.HTTP_202_ACCEPTED)
-def start_transform(tasks: BackgroundTasks, engine: DbEngine, _: Admin) -> AcceptedOut:
+def start_transform(tasks: BackgroundTasks, engine: DbEngine, _: Operator) -> AcceptedOut:
     tasks.add_task(_transform_job, engine)
     return AcceptedOut(message="Started dbt build. Follow it with GET /transform-runs.")
 
