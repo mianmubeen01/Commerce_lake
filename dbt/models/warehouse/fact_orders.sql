@@ -36,6 +36,8 @@ refunds as (
 orders as (
     select
         o.order_id,
+        {{ entity_key('o.customer_id') }}                             as customer_key,
+        {{ date_key("(o.ordered_at at time zone 'UTC')::date") }}     as date_key,
         o.customer_id,
         (o.ordered_at at time zone 'UTC')::date                       as order_date,
         o.ordered_at,
@@ -57,6 +59,8 @@ orders as (
 
 select
     *,
+    status                                                               as order_status,
+    gross_amount                                                         as gross_revenue,
     case when status in ('completed', 'processing')
          then net_amount - refunded_amount
          else 0

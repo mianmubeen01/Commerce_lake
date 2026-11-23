@@ -9,6 +9,7 @@ with latest_stock as (
 )
 
 select
+    {{ entity_key('p.product_id') }}  as product_key,
     p.product_id,
     p.product_name,
     p.category,
