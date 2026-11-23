@@ -25,6 +25,15 @@ class Settings(BaseSettings):
     app_env: str = "local"
     log_level: str = "INFO"
 
+    # Notification Service (core/alerts.py). "log" = write alerts to the app log (the
+    # mock channel); "webhook" = also POST them as JSON to ALERT_WEBHOOK_URL.
+    alert_channel: str = "log"
+    alert_webhook_url: str | None = None
+    # Freshness threshold used by the scheduler and the stale-data alerts.
+    freshness_max_age_hours: float = 24
+    # A run still "running" after this long was interrupted (process restarted).
+    stuck_run_minutes: int = 60
+
     @property
     def database_url(self) -> str:
         return (

@@ -81,7 +81,9 @@ services:
     build: .
     image: commercelake-app
     profiles: ["scheduler"]
-    command: python -m commercelake.cli schedule ${SCHEDULE_SOURCE:-shop_csv} --every-minutes ${SCHEDULE_EVERY_MINUTES:-60}
+    # Uses the schedule saved on the source (Sources page / `sources configure`);
+    # SCHEDULE_EVERY_MINUTES overrides it when set.
+    command: sh -c "python -m commercelake.cli schedule ${SCHEDULE_SOURCE:-shop_csv} ${SCHEDULE_EVERY_MINUTES:+--every-minutes $SCHEDULE_EVERY_MINUTES}"
     env_file: .env
     environment:
       POSTGRES_HOST: postgres

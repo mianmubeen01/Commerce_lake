@@ -1,6 +1,10 @@
 """CommerceLake backend API. Routers call the same functions as the CLI;
 there is no business logic here. Docs: http://localhost:8000/docs"""
 
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
@@ -9,7 +13,17 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from commercelake.api.routers import auth, pipeline, quality, runs, sources, users, warehouse
+from commercelake.api.routers import (
+    alerts,
+    auth,
+    overview,
+    pipeline,
+    quality,
+    runs,
+    sources,
+    users,
+    warehouse,
+)
 from commercelake.core.auth import AuthError, NotAllowed, UserError, UserExists, UserNotFound
 from commercelake.core.config import get_api_settings
 from commercelake.core.db import get_session
@@ -23,17 +37,41 @@ from commercelake.core.sources import (
 
 DbSession = Annotated[Session, Depends(get_session)]
 
-app = FastAPI(title="CommerceLake API", version="0.2.0")
+log = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """On start: runs left 'running' by a previous (crashed/restarted) API process can
+    never finish. Mark them failed so they show up as retryable, not stuck forever."""
+    try:
+        from commercelake.core.config import get_settings
+        from commercelake.pipelines.run import recover_interrupted_runs
+
+        minutes = get_settings().stuck_run_minutes
+        counts = recover_interrupted_runs(older_than=timedelta(minutes=minutes))
+        if any(counts.values()):
+            log.warning("marked interrupted runs as failed: %s", counts)
+    except Exception:  # never block the API start (e.g. database not ready yet)
+        log.exception("could not check for interrupted runs")
+    yield
+
+
+app = FastAPI(title="CommerceLake API", version="0.3.0", lifespan=lifespan,
+              description="E-commerce data platform: sources, pipelines, data quality, "
+                          "warehouse, analytics. Log in with POST /auth/login, then "
+                          "click Authorize and paste the access_token.")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[get_api_settings().frontend_origin],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH"],
+    allow_methods=["GET", "POST", "PATCH", "PUT"],
     allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["Content-Disposition", "X-Truncated"],
 )
 
-for module in (auth, users, sources, runs, quality, pipeline, warehouse):
+for module in (auth, users, overview, sources, runs, quality, pipeline, warehouse, alerts):
     app.include_router(module.router)
 
 ERROR_STATUS = {SourceNotFound: 404, DuplicateSource: 409, InvalidSourceConfig: 422}

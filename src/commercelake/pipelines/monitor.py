@@ -31,7 +31,8 @@ class Freshness:
 
 
 def freshness(engine: Engine | None = None, max_age: timedelta = DEFAULT_MAX_AGE,
-              now: datetime | None = None) -> list[Freshness]:
+              now: datetime | None = None, configured_only: bool = False) -> list[Freshness]:
+    """`configured_only`: only the datasets each source is set up to load (UC-03)."""
     engine = engine or get_engine()
     now = now or datetime.now(UTC)
     with Session(engine) as session:
@@ -47,7 +48,8 @@ def freshness(engine: Engine | None = None, max_age: timedelta = DEFAULT_MAX_AGE
 
         rows = []
         for source in sources:
-            for dataset in DATASETS:
+            wanted = source.datasets if configured_only and source.datasets else DATASETS
+            for dataset in [d for d in DATASETS if d in wanted]:
                 at = last_good.get((source.id, dataset))
                 age = now - at if at else None
                 status = "never" if at is None else ("stale" if age > max_age else "fresh")
