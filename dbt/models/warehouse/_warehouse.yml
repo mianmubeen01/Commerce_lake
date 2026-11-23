@@ -7,14 +7,22 @@ models:
   - name: dim_date
     description: One row per calendar day.
     columns:
+      - name: date_key
+        description: Surrogate key, integer YYYYMMDD.
+        data_tests: [unique, not_null]
       - name: date_day
         data_tests: [unique, not_null]
 
   - name: dim_customer
     description: One row per customer, current details + order history summary.
     columns:
+      - name: customer_key
+        description: Surrogate key, md5 of customer_id (the same in every rebuild).
+        data_tests: [unique, not_null]
       - name: customer_id
         data_tests: [unique, not_null]
+      - name: cohort_month
+        description: Month (YYYY-MM, UTC) of the first non-cancelled order; NULL if none.
       - name: order_count
         description: Orders that were not cancelled.
       - name: is_repeat_customer
@@ -23,6 +31,9 @@ models:
   - name: dim_product
     description: One row per product, with stock from the newest snapshot.
     columns:
+      - name: product_key
+        description: Surrogate key, md5 of product_id.
+        data_tests: [unique, not_null]
       - name: product_id
         data_tests: [unique, not_null]
 
@@ -31,6 +42,20 @@ models:
     columns:
       - name: order_id
         data_tests: [unique, not_null]
+      - name: customer_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+      - name: date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
       - name: customer_id
         data_tests:
           - not_null
@@ -52,6 +77,13 @@ models:
     columns:
       - name: order_item_id
         data_tests: [unique, not_null]
+      - name: product_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_key
       - name: order_id
         data_tests:
           - relationships:

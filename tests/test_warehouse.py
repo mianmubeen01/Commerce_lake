@@ -59,7 +59,7 @@ def warehouse(engine, clean_tables, tmp_path_factory):
 def test_transform_runs_are_recorded(warehouse):
     for run in (warehouse["first"].transform, warehouse["second"].transform):
         assert run.status == "success"
-        assert run.models_built == 15
+        assert run.models_built == 19
         assert run.tests_passed > 30 and run.tests_failed == 0
 
 

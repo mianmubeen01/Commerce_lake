@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users alerts reprocess
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users alerts reprocess metabase
 
 help:           
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -101,10 +101,13 @@ admin:
 users:
 	docker compose exec api python -m commercelake.cli users
 
+metabase:       ## connect Metabase to the warehouse + create the dashboards
+	docker compose exec api python -m commercelake.bi.metabase
+
 alerts:
 	docker compose exec api python -m commercelake.cli alerts
 
-reprocess:
+reprocess:      ## re-validate quarantined runs after a rule fix, then rebuild
 	docker compose exec api python -m commercelake.cli reprocess $(or $(SOURCE),shop_csv)
 
 test:            

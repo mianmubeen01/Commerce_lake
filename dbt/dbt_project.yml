@@ -29,3 +29,7 @@ models:
       +schema: warehouse
       +materialized: table    # what dashboards query: must be fast
       +post-hook: "analyze {{ this }}"
+    marts:
+      +schema: warehouse      # same schema: one place for analysts and the reader role
+      +materialized: table
+      +post-hook: "analyze {{ this }}"

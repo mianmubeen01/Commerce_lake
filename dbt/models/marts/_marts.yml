@@ -1,0 +1,55 @@
+version: 2
+
+# Marts: small, pre-aggregated tables for dashboards (Metabase + the web app).
+# They are built from the warehouse facts and dimensions only, so every number
+# here can be recomputed from fact_orders (the singular tests in tests/ do that).
+models:
+  - name: mart_sales_daily
+    description: Sales KPIs per order day and customer segment (Sales dashboard, UC-11).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [date_day, customer_segment]
+    columns:
+      - name: date_day
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: net_revenue
+        description: gross_revenue - discounts - refunds (revenue orders only).
+
+  - name: mart_product_sales
+    description: Item revenue per product, day and segment (completed/processing orders).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [date_day, customer_segment, product_id]
+    columns:
+      - name: product_key
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_product')
+                field: product_key
+
+  - name: mart_customer_monthly
+    description: Active, new and returning customers per month and segment (UC-12).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [year_month, customer_segment]
+
+  - name: mart_customer_cohorts
+    description: Retention per first-order cohort month, segment and months since first order.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [cohort_month, customer_segment, months_since_first]
+    columns:
+      - name: retention_rate
+        description: active_customers / cohort_size (0..1).
+      - name: months_since_first
+        data_tests: [not_null]

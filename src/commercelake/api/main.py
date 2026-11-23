@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from commercelake.api.routers import (
     alerts,
+    analytics,
     auth,
     overview,
     pipeline,
@@ -71,7 +72,8 @@ app.add_middleware(
     expose_headers=["Content-Disposition", "X-Truncated"],
 )
 
-for module in (auth, users, overview, sources, runs, quality, pipeline, warehouse, alerts):
+for module in (auth, users, overview, sources, runs, quality, pipeline, warehouse, analytics,
+               alerts):
     app.include_router(module.router)
 
 ERROR_STATUS = {SourceNotFound: 404, DuplicateSource: 409, InvalidSourceConfig: 422}
