@@ -58,7 +58,7 @@ def empty_all_tables(engine) -> None:
         conn.execute(text(
             f"TRUNCATE {raw}, quarantine.records, meta.quality_results, "
             "meta.validation_runs, meta.checkpoints, meta.pipeline_runs, meta.sources, "
-            "meta.transform_runs, meta.refresh_tokens, meta.audit_log, meta.users "
+            "meta.transform_runs, meta.alerts, meta.refresh_tokens, meta.audit_log, meta.users "
             "RESTART IDENTITY CASCADE"))
 
 

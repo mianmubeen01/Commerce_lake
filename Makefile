@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users alerts reprocess
 
 help:           
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -100,6 +100,12 @@ admin:
 
 users:
 	docker compose exec api python -m commercelake.cli users
+
+alerts:
+	docker compose exec api python -m commercelake.cli alerts
+
+reprocess:
+	docker compose exec api python -m commercelake.cli reprocess $(or $(SOURCE),shop_csv)
 
 test:            
 	pytest -q

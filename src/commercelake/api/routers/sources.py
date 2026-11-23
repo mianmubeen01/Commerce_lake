@@ -1,16 +1,31 @@
-"""Sources: register (admin), test (operator) and list (UC-01, UC-02). Same functions as the CLI."""
+"""Sources: register (admin), test + configure ingestion (operator) and list (UC-01..03).
+Same functions as the CLI."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, status
 
 from commercelake.api.deps import Admin, DbSession, Operator, Viewer
-from commercelake.api.schemas import ConnectionTestOut, SourceIn, SourceOut
+from commercelake.api.schemas import (
+    AvailableDatasetsOut,
+    ConnectionTestOut,
+    IngestionConfigIn,
+    SourceIn,
+    SourceOut,
+)
+from commercelake.connectors import build_connector
 from commercelake.core.models import Source
-from commercelake.core.security import redact
-from commercelake.core.sources import list_sources, register_source, test_source
+from commercelake.core.security import redact, safe_error_message
+from commercelake.core.sources import (
+    configure_ingestion,
+    datasets_of,
+    get_source,
+    list_sources,
+    register_source,
+    test_source,
+)
 
 router = APIRouter(prefix="/sources", tags=["sources"])
 
@@ -41,7 +56,33 @@ def add_source(body: SourceIn, session: DbSession, _: Admin) -> SourceOut:
     return _out(register_source(session, body.name, body.source_type, body.config))
 
 
+@router.get("/{name}", response_model=SourceOut)
+def get_one_source(name: str, session: DbSession, _: Viewer) -> SourceOut:
+    return _out(get_source(session, name))
+
+
 @router.post("/{name}/test", response_model=ConnectionTestOut)
 def run_connection_test(name: str, session: DbSession, _: Operator) -> ConnectionTestOut:
     result = test_source(session, name)
     return ConnectionTestOut(ok=result.ok, message=result.message)
+
+
+@router.get("/{name}/datasets", response_model=AvailableDatasetsOut)
+def available_datasets(name: str, session: DbSession, _: Operator) -> AvailableDatasetsOut:
+    """Datasets the source offers right now (asks the source; reads no records)."""
+    source = get_source(session, name)
+    try:
+        available = build_connector(source.source_type, source.config).list_datasets()
+    except Exception as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+                            f"Could not list the datasets: {safe_error_message(exc)}") from None
+    return AvailableDatasetsOut(source=name, available=available, selected=datasets_of(source))
+
+
+@router.put("/{name}/ingestion", response_model=SourceOut)
+def save_ingestion_config(name: str, body: IngestionConfigIn, session: DbSession,
+                          _: Operator) -> SourceOut:
+    """UC-03: choose datasets, default mode and schedule. Invalid settings are rejected
+    (422) and nothing is saved."""
+    return _out(configure_ingestion(session, name, datasets=body.datasets, mode=body.mode,
+                                    schedule_minutes=body.schedule_minutes))

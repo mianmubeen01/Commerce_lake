@@ -58,6 +58,9 @@ class Source(Base):
     __tablename__ = "sources"
     __table_args__ = (
         CheckConstraint(f"source_type IN {SOURCE_TYPES}", name="source_type"),
+        CheckConstraint(f"ingest_mode IN {RUN_MODES}", name="ingest_mode"),
+        CheckConstraint("schedule_minutes IS NULL OR schedule_minutes BETWEEN 5 AND 10080",
+                        name="schedule_minutes"),
         {"schema": "meta"},
     )
 
@@ -65,6 +68,10 @@ class Source(Base):
     name: Mapped[str] = mapped_column(String(100), unique=True)
     source_type: Mapped[str] = mapped_column(String(20))
     config: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    # Ingestion settings (UC-03). datasets=None means "all datasets".
+    datasets: Mapped[list[str] | None] = mapped_column(JSONB)
+    ingest_mode: Mapped[str] = mapped_column(String(20), server_default="incremental")
+    schedule_minutes: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20), server_default="registered")
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_test_ok: Mapped[bool | None]
@@ -276,6 +283,38 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(50))
     target_user_id: Mapped[int | None] = mapped_column(ForeignKey("meta.users.id"))
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default="{}")
+
+
+ALERT_SEVERITIES = ("critical", "warning", "info")
+
+
+class Alert(Base):
+    """One alert event (UC-16, Notification Service): something an engineer should see.
+
+    Recorded first, then delivered to the configured channel (log or webhook).
+    `delivered` says whether the channel accepted it."""
+
+    __tablename__ = "alerts"
+    __table_args__ = (
+        CheckConstraint(f"severity IN {ALERT_SEVERITIES}", name="severity"),
+        Index("ix_alerts_open", "kind", "source", "dataset", "acknowledged_at"),
+        {"schema": "meta"},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    kind: Mapped[str] = mapped_column(String(40))
+    severity: Mapped[str] = mapped_column(String(20))
+    source: Mapped[str | None] = mapped_column(String(100))
+    dataset: Mapped[str | None] = mapped_column(String(50))
+    message: Mapped[str] = mapped_column(Text)
+    ref_type: Mapped[str | None] = mapped_column(String(40))
+    ref_id: Mapped[int | None] = mapped_column(BigInteger)
+    channel: Mapped[str] = mapped_column(String(20))
+    delivered: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    delivery_error: Mapped[str | None] = mapped_column(Text)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_by_id: Mapped[int | None] = mapped_column(ForeignKey("meta.users.id"))
 
 
 def _raw_table(dataset: str) -> Table:

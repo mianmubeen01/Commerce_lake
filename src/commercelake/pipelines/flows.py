@@ -32,7 +32,8 @@ def ingest_dataset_flow(source_name: str, dataset: str, mode: str = "historical"
 @flow(name="ingest-source")
 def ingest_source_flow(source_name: str, datasets: list[str] | None = None,
                        mode: str = "historical", with_validation: bool = True,
-                       with_transform: bool = False) -> PipelineResult:
+                       with_transform: bool = False,
+                       check_freshness: bool = False) -> PipelineResult:
     """Ingest (and validate) several datasets parents-first, then optionally dbt.
 
     One failing dataset does not stop the others, but the flow is marked
@@ -53,6 +54,13 @@ def ingest_source_flow(source_name: str, datasets: list[str] | None = None,
             v.checkpoint if v else "-", f" | PROBLEM: {r.problem}" if r.problem else "")
     if with_transform:
         _log_transform(logger, result.transform, result.transform_problem)
+
+    if check_freshness:  # the Monitoring System: raise stale-data alerts (UC-16)
+        from commercelake.core.alerts import check_freshness as raise_stale_alerts
+        from commercelake.core.db import get_engine
+
+        raised = raise_stale_alerts(get_engine())
+        logger.info("freshness check: %s new stale-data alert(s)", len(raised))
 
     problems = [r.dataset for r in result.datasets if not r.ok]
     if result.transform_problem:
@@ -95,5 +103,5 @@ def serve_incremental(source_name: str, every_minutes: int) -> None:
         name=f"incremental-{source_name}",
         interval=timedelta(minutes=every_minutes),
         parameters={"source_name": source_name, "mode": "incremental",
-                    "with_transform": True},
+                    "with_transform": True, "check_freshness": True},
     )

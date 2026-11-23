@@ -14,7 +14,11 @@
   freshness [--max-age-hours 24]
   quality [--limit 20] | quality --run VALIDATION_RUN_ID
   quarantine [--dataset orders] [--limit 20]
-  schedule SOURCE [--every-minutes 60]
+  schedule SOURCE [--every-minutes 60]       (default: the source's schedule)
+  sources configure NAME [--dataset orders ...] [--mode incremental] [--schedule-minutes 60]
+  reprocess SOURCE [--dataset orders ...] [--no-transform]
+  alerts [--open] | check-freshness [--max-age-hours 24]
+  recover-runs [--older-than-minutes 60]
   create-admin --email EMAIL --name NAME     (asks for the password)
   users
 
@@ -45,7 +49,14 @@ from commercelake.core.models import (
     User,
     ValidationRun,
 )
-from commercelake.core.sources import SourceError, list_sources, register_source, test_source
+from commercelake.core.sources import (
+    SourceError,
+    configure_ingestion,
+    datasets_of,
+    list_sources,
+    register_source,
+    test_source,
+)
 
 
 def _table(rows: list[list], headers: list[str]) -> None:
@@ -75,8 +86,20 @@ def cmd_sources_list(args) -> int:
     with Session(get_engine()) as session:
         _table([[s.name, s.source_type, s.status, s.last_test_ok,
                  s.last_tested_at and s.last_tested_at.strftime("%Y-%m-%d %H:%M"),
+                 "all" if not s.datasets else ",".join(s.datasets), s.ingest_mode,
+                 s.schedule_minutes and f"{s.schedule_minutes} min",
                  s.last_test_message] for s in list_sources(session)],
-               ["NAME", "TYPE", "STATUS", "TEST_OK", "TESTED_AT", "MESSAGE"])
+               ["NAME", "TYPE", "STATUS", "TEST_OK", "TESTED_AT", "DATASETS", "MODE",
+                "SCHEDULE", "MESSAGE"])
+    return 0
+
+
+def cmd_sources_configure(args) -> int:
+    with Session(get_engine()) as session:
+        s = configure_ingestion(session, args.name, datasets=args.dataset, mode=args.mode,
+                                schedule_minutes=args.schedule_minutes)
+        print(f"OK  {s.name}: datasets={','.join(datasets_of(s))} mode={s.ingest_mode} "
+              f"schedule={f'every {s.schedule_minutes} min' if s.schedule_minutes else 'off'}")
     return 0
 
 
@@ -111,7 +134,8 @@ def _print_transform(summary, problem) -> None:
 
 
 def cmd_ingest(args) -> int:
-    datasets = [d for d in DATASETS if d in set(args.dataset or DATASETS)]  # parents first
+    # Not given = the datasets the source is configured for (sources configure).
+    datasets = [d for d in DATASETS if d in set(args.dataset)] if args.dataset else None
     validate = not args.skip_validation
     mode = "incremental" if args.incremental else "historical"
     if args.transform and not validate:
@@ -196,10 +220,64 @@ def cmd_validate(args) -> int:
 def cmd_retry(args) -> int:
     from commercelake.pipelines.run import retry_run
 
-    result = retry_run(args.run_id)
+    result = retry_run(args.run_id, with_transform=args.transform)
     print(f"Retrying run {args.run_id}:")
     _print_result(result)
+    if args.transform:
+        _print_transform(result.transform, result.transform_problem)
+    return 0 if result.ok and not result.transform_problem else 1
+
+
+def cmd_reprocess(args) -> int:
+    from commercelake.pipelines.run import reprocess
+
+    result = reprocess(args.source, args.dataset, with_transform=not args.no_transform)
+    for v in result.validations:
+        print(f"{'OK  ' if v.status == 'success' else 'FAIL'}  {v.dataset:<12} "
+              f"ingest run={v.ingest_run_id:<4} valid={v.rows_valid:<6} "
+              f"quarantined={v.rows_quarantined}")
+    if not result.validations:
+        print("Nothing to re-validate: no run has quarantined records.")
+    for p in result.problems:
+        print(f"FAIL  {p}")
+    if not args.no_transform:
+        _print_transform(result.transform, result.transform_problem)
     return 0 if result.ok else 1
+
+
+def cmd_alerts(args) -> int:
+    from commercelake.core.models import Alert
+
+    with Session(get_engine()) as session:
+        query = select(Alert).order_by(Alert.id.desc()).limit(args.limit)
+        if args.open:
+            query = query.where(Alert.acknowledged_at.is_(None))
+        _table([[a.id, a.at.strftime("%Y-%m-%d %H:%M"), a.severity, a.kind,
+                 f"{a.source or ''}{'.' + a.dataset if a.dataset else ''}",
+                 "yes" if a.delivered else "NO", "open" if a.acknowledged_at is None else "ack",
+                 a.message] for a in session.scalars(query)],
+               ["ID", "AT", "SEVERITY", "KIND", "WHAT", "SENT", "STATE", "MESSAGE"])
+    return 0
+
+
+def cmd_check_freshness(args) -> int:
+    from datetime import timedelta
+
+    from commercelake.core.alerts import check_freshness
+
+    raised = check_freshness(get_engine(), max_age=timedelta(hours=args.max_age_hours))
+    print(f"{len(raised)} new stale-data alert(s)" + (f": ids {raised}" if raised else ""))
+    return 0
+
+
+def cmd_recover_runs(args) -> int:
+    from datetime import timedelta
+
+    from commercelake.pipelines.run import recover_interrupted_runs
+
+    counts = recover_interrupted_runs(older_than=timedelta(minutes=args.older_than_minutes))
+    print(f"Marked as failed (interrupted): {counts}")
+    return 0
 
 
 def cmd_runs(args) -> int:
@@ -242,11 +320,16 @@ def cmd_freshness(args) -> int:
 
 
 def cmd_schedule(args) -> int:
+    from commercelake.core.sources import get_source
     from commercelake.pipelines.flows import serve_incremental
 
-    print(f"Incremental loads for '{args.source}' every {args.every_minutes} min. "
+    every = args.every_minutes
+    if every is None:   # the schedule saved on the source (sources configure)
+        with Session(get_engine()) as session:
+            every = get_source(session, args.source).schedule_minutes or 60
+    print(f"Incremental loads for '{args.source}' every {every} min. "
           "See them in the Prefect UI. Ctrl+C to stop.")
-    serve_incremental(args.source, args.every_minutes)
+    serve_incremental(args.source, every)
     return 0
 
 
@@ -326,6 +409,13 @@ def build_parser() -> argparse.ArgumentParser:
     test = src_sub.add_parser("test", help="test the connection (UC-02)")
     test.add_argument("name")
     test.set_defaults(func=cmd_sources_test)
+    cfg = src_sub.add_parser("configure", help="datasets, mode and schedule (UC-03)")
+    cfg.add_argument("name")
+    cfg.add_argument("--dataset", action="append", choices=list(DATASETS),
+                     help="repeat for several; default: all datasets")
+    cfg.add_argument("--mode", choices=["historical", "incremental"], default="incremental")
+    cfg.add_argument("--schedule-minutes", type=int, help="omit for no schedule")
+    cfg.set_defaults(func=cmd_sources_configure)
 
     ing = sub.add_parser("ingest", help="ingest into raw + validate (UC-04 / UC-05)")
     ing.add_argument("source")
@@ -358,7 +448,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     rty = sub.add_parser("retry", help="retry a failed ingestion run (UC-10)")
     rty.add_argument("run_id", type=int)
+    rty.add_argument("--transform", action="store_true",
+                     help="then rebuild the warehouse (if every dataset is in a good state)")
     rty.set_defaults(func=cmd_retry)
+
+    rep = sub.add_parser("reprocess", help="re-validate quarantined runs + rebuild (Workflow D)")
+    rep.add_argument("source")
+    rep.add_argument("--dataset", action="append", choices=list(DATASETS))
+    rep.add_argument("--no-transform", action="store_true")
+    rep.set_defaults(func=cmd_reprocess)
+
+    alr = sub.add_parser("alerts", help="alert events (failed runs, stale data)")
+    alr.add_argument("--open", action="store_true", help="only unacknowledged alerts")
+    alr.add_argument("--limit", type=int, default=20)
+    alr.set_defaults(func=cmd_alerts)
+
+    chk = sub.add_parser("check-freshness", help="raise stale-data alerts now")
+    chk.add_argument("--max-age-hours", type=float, default=24)
+    chk.set_defaults(func=cmd_check_freshness)
+
+    rec = sub.add_parser("recover-runs", help="mark runs stuck in 'running' as failed")
+    rec.add_argument("--older-than-minutes", type=int, default=60)
+    rec.set_defaults(func=cmd_recover_runs)
 
     runs = sub.add_parser("runs", help="show recent pipeline runs (UC-09)")
     runs.add_argument("--limit", type=int, default=20)
@@ -383,7 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sch = sub.add_parser("schedule", help="run incremental loads on a timer (Prefect)")
     sch.add_argument("source")
-    sch.add_argument("--every-minutes", type=int, default=60)
+    sch.add_argument("--every-minutes", type=int, default=None,
+                     help="default: the source's saved schedule, else 60")
     sch.set_defaults(func=cmd_schedule)
 
     adm = sub.add_parser("create-admin", help="create an admin user (asks for the password)")

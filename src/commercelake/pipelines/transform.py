@@ -6,6 +6,12 @@ meta.transform_runs, like ingestion and validation runs.
 
 Same bookkeeping pattern as the other steps: the run is saved as "running"
 first, then finished as "success" or "failed" with a safe error message.
+
+ATOMIC SWAP (UC-08 "failed loads do not report success"): dbt builds into
+`staging__build` / `warehouse__build`, never into the live schemas. Only when
+EVERY model and test passed are the build schemas swapped in, in one database
+transaction. A failed build leaves the live warehouse exactly as it was, so
+dashboards never show half a build.
 """
 
 from __future__ import annotations
@@ -21,13 +27,16 @@ from sqlalchemy import Engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
-from commercelake.core.db import get_engine
+from commercelake.core.alerts import raise_alert
+from commercelake.core.db import READER_ROLE, get_engine
 from commercelake.core.models import TransformRun
 from commercelake.core.security import redact
 
 DEFAULT_DBT_DIR = Path(__file__).resolve().parents[3] / "dbt"
 
 TRANSFORM_LOCK_ID = 727_001
+LIVE_SCHEMAS = ("staging", "warehouse")
+BUILD_SUFFIX = "__build"     # dbt/macros/generate_schema_name.sql adds it
 
 
 @dataclass
@@ -62,6 +71,7 @@ def _dbt_connection_env(url: URL) -> Iterator[None]:
         "POSTGRES_USER": url.username or "",
         "POSTGRES_PASSWORD": url.password or "",
         "POSTGRES_DB": url.database or "",
+        "DBT_SCHEMA_SUFFIX": BUILD_SUFFIX,
     }
     saved = {k: os.environ.get(k) for k in values}
     os.environ.update(values)
@@ -98,11 +108,16 @@ def run_transform(*, engine: Engine | None = None, prefect_flow_run_id: str | No
             if not got_lock:
                 summary.status, summary.error = "failed", "Another transform is already running"
             else:
+                _drop_build_schemas(engine)
                 with _dbt_connection_env(engine.url):
                     args = ["build", "--project-dir", str(project),
                             "--profiles-dir", str(project)]
                     result = dbtRunner().invoke(args if verbose else ["--quiet", *args])
                 _count(summary, result)
+                if summary.status == "success":
+                    swap_in_build(engine)
+                else:
+                    _drop_build_schemas(engine)
         except Exception as exc:  # dbt itself crashed (bad project, no database...)
             summary.status, summary.error = "failed", _short(str(exc) or type(exc).__name__)
         finally:
@@ -124,8 +139,45 @@ def run_transform(*, engine: Engine | None = None, prefect_flow_run_id: str | No
         session.commit()
 
     if summary.status != "success":
+        raise_alert(engine, "transform_failed", ref_type="transform_run", ref_id=run_id,
+                    message=f"Warehouse build {run_id} failed: {summary.error}. "
+                            "The live warehouse was NOT changed.")
         raise TransformFailed(summary)
     return summary
+
+
+def _drop_build_schemas(engine: Engine) -> None:
+    with engine.begin() as conn:
+        for schema in LIVE_SCHEMAS:
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}{BUILD_SUFFIX}" CASCADE')
+
+
+def swap_in_build(engine: Engine) -> None:
+    """Replace the live staging + warehouse schemas by the finished build, atomically.
+
+    Readers see either the whole old warehouse or the whole new one. The read-only
+    role gets its rights on the new schemas in the same transaction."""
+    with engine.begin() as conn:
+        conn.exec_driver_sql("SET LOCAL lock_timeout = '30s'")
+        existing = set(conn.scalars(text("select nspname from pg_namespace")))
+        for schema in LIVE_SCHEMAS:
+            if f"{schema}{BUILD_SUFFIX}" not in existing:
+                raise RuntimeError(f"Build schema {schema}{BUILD_SUFFIX} is missing")
+        for schema in LIVE_SCHEMAS:
+            if schema in existing:
+                conn.exec_driver_sql(f'ALTER SCHEMA "{schema}" RENAME TO "{schema}__old"')
+            conn.exec_driver_sql(f'ALTER SCHEMA "{schema}{BUILD_SUFFIX}" RENAME TO "{schema}"')
+            if schema in existing:
+                conn.exec_driver_sql(f'DROP SCHEMA "{schema}__old" CASCADE')
+        has_reader = conn.scalar(text("select 1 from pg_roles where rolname = :r"),
+                                 {"r": READER_ROLE})
+        if has_reader:
+            schemas = ", ".join(LIVE_SCHEMAS)
+            conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {schemas} TO {READER_ROLE}")
+            conn.exec_driver_sql(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schemas} "
+                                 f"TO {READER_ROLE}")
+            conn.exec_driver_sql(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schemas} "
+                                 f"GRANT SELECT ON TABLES TO {READER_ROLE}")
 
 
 def _count(summary: TransformSummary, result) -> None:

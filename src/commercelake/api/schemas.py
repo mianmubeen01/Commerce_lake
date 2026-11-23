@@ -27,6 +27,9 @@ class SourceOut(Out):
     name: str
     source_type: str
     config: dict[str, Any]
+    datasets: list[str] | None = Field(description="Datasets to load; null = all")
+    ingest_mode: str
+    schedule_minutes: int | None
     status: str
     last_tested_at: datetime | None
     last_test_ok: bool | None
@@ -37,6 +40,21 @@ class SourceOut(Out):
 class ConnectionTestOut(BaseModel):
     ok: bool
     message: str
+
+
+class IngestionConfigIn(BaseModel):
+    """UC-03: what to load and how. Saved only if everything is valid."""
+    datasets: list[str] | None = Field(default=None, examples=[["customers", "orders"]],
+                                       description="null = all datasets")
+    mode: Literal["historical", "incremental"] = "incremental"
+    schedule_minutes: int | None = Field(default=None, examples=[60],
+                                         description="null = not scheduled; 5..10080")
+
+
+class AvailableDatasetsOut(BaseModel):
+    source: str
+    available: list[str]
+    selected: list[str]
 
 
 # ---- runs -----------------------------------------------------------------------
@@ -74,6 +92,15 @@ class RunOut(Out):
 
 class RunDetailOut(RunOut):
     validation: ValidationRunOut | None
+    source_type: str | None = None
+    failed_step: Literal["ingest", "validate"] | None = Field(
+        default=None, description="Which task failed (UC-18)")
+    retryable: bool = False
+    retry_blocked_reason: str | None = None
+    checkpoint: CheckpointOut | None = None
+    attempts: list[RunOut] = Field(default_factory=list,
+                                   description="The whole retry chain, oldest first")
+    failed_rules: list[QualityResultOut] = Field(default_factory=list)
 
 
 class DatasetResultOut(BaseModel):
@@ -87,6 +114,8 @@ class DatasetResultOut(BaseModel):
     rows_valid: int | None
     rows_quarantined: int | None
     checkpoint: str | None
+    transform_status: str | None = None
+    transform_problem: str | None = None
 
 
 class CheckpointOut(BaseModel):
@@ -135,9 +164,35 @@ class QuarantineOut(BaseModel):
 # ---- pipeline + transform ---------------------------------------------------------
 class PipelineRunIn(BaseModel):
     source: str = Field(examples=["shop_csv"])
-    mode: Literal["historical", "incremental"] = "incremental"
-    datasets: list[str] | None = Field(default=None, description="Default: all 7 datasets")
+    mode: Literal["historical", "incremental"] | None = Field(
+        default=None, description="Default: the source's configured mode")
+    datasets: list[str] | None = Field(default=None,
+                                       description="Default: the source's configured datasets")
     with_transform: bool = True
+
+
+class ReprocessIn(BaseModel):
+    """Workflow D: re-validate blocked runs after a rule fix, then rebuild."""
+    source: str = Field(examples=["shop_csv"])
+    datasets: list[str] | None = None
+    with_transform: bool = True
+
+
+class AlertOut(Out):
+    id: int
+    at: datetime
+    kind: str
+    severity: str
+    source: str | None
+    dataset: str | None
+    message: str
+    ref_type: str | None
+    ref_id: int | None
+    channel: str
+    delivered: bool
+    delivery_error: str | None
+    acknowledged_at: datetime | None
+    acknowledged_by_id: int | None
 
 
 class AcceptedOut(BaseModel):
@@ -246,3 +301,6 @@ class AuditOut(Out):
     action: str
     target_user_id: int | None
     details: dict[str, Any]
+
+
+RunDetailOut.model_rebuild()

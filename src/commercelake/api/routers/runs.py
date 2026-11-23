@@ -13,14 +13,15 @@ from commercelake.api.schemas import (
     CheckpointOut,
     DatasetResultOut,
     FreshnessOut,
+    QualityResultOut,
     RunDetailOut,
     RunOut,
     ValidationRunOut,
     columns_of,
 )
-from commercelake.core.models import Checkpoint, PipelineRun, Source, ValidationRun
+from commercelake.core.models import Checkpoint, PipelineRun, QualityResult, Source, ValidationRun
 from commercelake.pipelines.monitor import freshness
-from commercelake.pipelines.run import DatasetResult, retry_run
+from commercelake.pipelines.run import DatasetResult, retry_eligibility, retry_run
 
 router = APIRouter(tags=["runs"])
 
@@ -43,23 +44,68 @@ def list_runs(session: DbSession, _: Viewer, page: Page,
 
 @router.get("/runs/{run_id}", response_model=RunDetailOut)
 def get_run(run_id: int, session: DbSession, _: Viewer) -> RunDetailOut:
-    row = session.execute(select(PipelineRun, Source.name).join(Source)
+    """Everything needed to investigate a run (UC-18): the error, which step failed,
+    the validation and its failed rules, the source + checkpoint, the retry chain,
+    and whether (or why not) it can be retried."""
+    row = session.execute(select(PipelineRun, Source).join(Source)
                           .where(PipelineRun.id == run_id)).first()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No pipeline run with id {run_id}")
-    run, name = row
+    run, source = row
+    name = source.name
     vrun = session.scalar(select(ValidationRun).where(ValidationRun.ingest_run_id == run_id)
                           .order_by(ValidationRun.id.desc()).limit(1))
     validation = ValidationRunOut.model_validate(columns_of(vrun, source=name)) if vrun else None
-    return RunDetailOut.model_validate(columns_of(run, source=name, validation=validation))
+    failed_rules = []
+    if vrun:
+        failed_rules = [QualityResultOut.model_validate(q) for q in session.scalars(
+            select(QualityResult).where(QualityResult.validation_run_id == vrun.id,
+                                        QualityResult.failed > 0)
+            .order_by(QualityResult.failed.desc()))]
+
+    failed_step = None
+    if run.status == "failed":
+        failed_step = "ingest"
+    elif vrun is not None and vrun.status == "failed":
+        failed_step = "validate"
+
+    checkpoint = session.get(Checkpoint, (run.source_id, run.dataset))
+    chain = _retry_chain(session, run)
+    reason = retry_eligibility(session, run_id) if run.status == "failed" else (
+        "Only failed ingestion runs can be retried")
+    return RunDetailOut.model_validate(columns_of(
+        run, source=name, validation=validation, source_type=source.source_type,
+        failed_step=failed_step, retryable=reason is None, retry_blocked_reason=reason,
+        checkpoint=CheckpointOut(source=name, dataset=checkpoint.dataset,
+                                 cursor_value=checkpoint.cursor_value, run_id=checkpoint.run_id,
+                                 updated_at=checkpoint.updated_at) if checkpoint else None,
+        attempts=[RunOut.model_validate(columns_of(r, source=name)) for r in chain],
+        failed_rules=failed_rules))
+
+
+def _retry_chain(session, run: PipelineRun) -> list[PipelineRun]:
+    """All attempts linked to this run (first try .. latest retry), oldest first."""
+    root = run
+    while root.retry_of_run_id:
+        root = session.get(PipelineRun, root.retry_of_run_id)
+    chain, todo = [], [root]
+    while todo:
+        current = todo.pop()
+        chain.append(current)
+        todo.extend(session.scalars(select(PipelineRun)
+                                    .where(PipelineRun.retry_of_run_id == current.id)))
+    return sorted(chain, key=lambda r: r.id)
 
 
 @router.post("/runs/{run_id}/retry", response_model=DatasetResultOut)
-def retry(run_id: int, session: DbSession, engine: DbEngine, _: Operator) -> DatasetResultOut:
-    """Run a failed ingestion again (one dataset, so it runs while you wait)."""
+def retry(run_id: int, session: DbSession, engine: DbEngine, _: Operator,
+          with_transform: bool = True) -> DatasetResultOut:
+    """Run a failed ingestion again (one dataset, so it runs while you wait).
+    With `with_transform` (default), the warehouse is rebuilt afterwards when every
+    dataset of the source is in a good state again."""
     if session.get(PipelineRun, run_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"No pipeline run with id {run_id}")
-    return dataset_result_out(retry_run(run_id, engine=engine))
+    return dataset_result_out(retry_run(run_id, engine=engine, with_transform=with_transform))
 
 
 def dataset_result_out(r: DatasetResult) -> DatasetResultOut:
@@ -71,7 +117,9 @@ def dataset_result_out(r: DatasetResult) -> DatasetResultOut:
         validation_status=v.status if v else None,
         rows_valid=v.rows_valid if v else None,
         rows_quarantined=v.rows_quarantined if v else None,
-        checkpoint=v.checkpoint if v else None)
+        checkpoint=v.checkpoint if v else None,
+        transform_status=r.transform.status if r.transform else None,
+        transform_problem=r.transform_problem)
 
 
 @router.get("/checkpoints", response_model=list[CheckpointOut])
