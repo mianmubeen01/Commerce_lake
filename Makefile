@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users web metabase alerts reprocess demo-users e2e demo-video ci
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users web metabase alerts reprocess demo-users e2e demo-video benchmark ci
 
 help:           
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -122,6 +122,9 @@ e2e:            ## browser tests (needs the stack + demo users)
 demo-video:     ## record the demo walkthrough video into docs/demo/
 	cd frontend && npx playwright test --project=demo && \
 		cp test-results/demo-*/video.webm ../docs/demo/commercelake-demo.webm
+
+benchmark:      ## measure ingestion, validation, transform and query speed
+	docker compose exec api python -m commercelake.benchmark
 
 ci: lint test   ## what CI runs for the backend
 	cd frontend && npm run lint && npm run typecheck && npm run build
