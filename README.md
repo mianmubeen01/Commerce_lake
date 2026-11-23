@@ -4,14 +4,23 @@ An e-commerce data engineering platform (portfolio project). It brings in shop d
 (orders, customers, products, payments), checks and cleans it, stores it in a
 warehouse, and shows it on dashboards.
 
-> Status: **Step 7 – backend API.** Data is loaded, validated and turned by dbt into a
-> tested star-schema warehouse. Everything can be done through a REST API with
-> user logins and roles (viewer, operator, admin), including read-only SQL and CSV export on the warehouse.
+> Status: **feature-complete MVP.** Sources → ingestion → validation → dbt warehouse →
+> sales & customer analytics, with monitoring, alerts, retry and reprocessing. A web app,
+> Metabase dashboards, a REST API with roles, 270+ backend tests, 15 browser tests and CI.
+
+![Sales dashboard](docs/screenshots/02-sales.png)
+
+**Docs:** [architecture](docs/architecture.md) · [data model / ERD](docs/data-model.md) ·
+[data dictionary](docs/data-dictionary.md) · [metric definitions](docs/metrics.md) ·
+[API](docs/api.md) · [demo script](docs/demo-script.md) ·
+[demo video](docs/demo/commercelake-demo.webm) · [benchmark](docs/benchmark.md) ·
+[screenshots](docs/screenshots/) · use case spec: `CommerceLake_Use_Case_Specification_with_Diagrams.docx`
 
 ## What runs
 
 | Service | URL | What it does |
 |---|---|---|
+| Web app (Next.js) | http://localhost:3001 | Dashboards, explorer, pipelines, quality, sources, users |
 | API (FastAPI) | http://localhost:8000/docs | Our backend |
 | Prefect | http://localhost:4200 | Runs and records pipelines |
 | Metabase | http://localhost:3000 | Business dashboards |
@@ -37,7 +46,11 @@ make quarantine DATASET=orders   # the bad records and why
 make incremental          # load only what changed since the checkpoint
 make transform            # rebuild staging + warehouse with dbt
 make pipeline             # incremental load + validate + transform (what the scheduler runs)
+make demo-users           # local logins for the web app (demo.admin@example.com, ...)
+make metabase             # Metabase: warehouse connection + Sales/Customers dashboards
 ```
+
+Then open **http://localhost:3001**.
 
 **Upgrading an existing `.env`:** copy any new lines from `.env.example` into your
 `.env` (Step 3: `SHOP_API_KEY`, `MOCK_API_*`; Step 5: `MOCK_API_AS_OF`, `SCHEDULE_*`;
@@ -225,10 +238,14 @@ raw.<dataset>  ──►  staging.stg_<dataset>          ──►  warehouse (s
   choose a 20× slower join plan). One transform at a time (Postgres advisory lock).
 - Alembic manages `meta`, `raw`, `quarantine`; dbt owns `staging` and `warehouse`.
 
-**Known limitation:** `dbt build` replaces tables one by one. If a dbt test fails halfway,
-some warehouse tables are already new and some are old. The failed build is recorded
-(`make transforms`). Fix for later: build into a separate schema and swap it in only when
-every test passed.
+**Atomic builds:** the app's transform builds into `staging__build` / `warehouse__build`
+and swaps them in (one transaction) only when every model and test passed. A failed build
+leaves the live warehouse untouched. (`make dbt` by hand builds straight into the live schemas.)
+
+**Marts** (`dbt/models/marts`): `mart_sales_daily`, `mart_product_sales`,
+`mart_customer_monthly`, `mart_customer_cohorts`, pre-aggregated for the dashboards and
+tested against the facts. Surrogate keys (`customer_key`, `product_key`, `date_key`) are
+deterministic. See [docs/data-model.md](docs/data-model.md) and [docs/metrics.md](docs/metrics.md).
 
 Useful: `make transform` (quiet, one summary line), `docker compose exec api python -m
 commercelake.cli transform --verbose` (every model and test), `make dbt ARGS="test --select
@@ -319,15 +336,41 @@ dbt's rebuilt tables readable. The text checks (one statement, starts with SELEC
 only give friendlier errors; the role is the real protection, and the tests attack it
 directly.
 
-**Known limitations.** Logout ends the refresh token; an access token already handed
+**Known limitations (API).** Logout ends the refresh token; an access token already handed
 out still works until it expires (max 15 minutes). Login attempts are limited per
 account, not per IP address. Background jobs use FastAPI `BackgroundTasks`: if the API restarts
-during a job, the job stops and its run row stays `running`. A real queue (Celery, or
-Prefect deployments) would fix that. API-started runs are recorded in `meta.*` but do not
-show in the Prefect UI. A retry does not rebuild the warehouse; call `POST /transform`
-after it. The SQL check refuses any `;` inside the query, even one inside a text value.
+during a job, the job stops; on the next start runs older than `STUCK_RUN_MINUTES` are
+marked failed (and can be retried). A real queue would resume them instead. API-started
+runs are recorded in `meta.*` but do not show in the Prefect UI. The SQL check refuses any `;` inside the query, even one inside a text value.
 Migration 0005 sets the reader's password once. If you change `READER_PASSWORD` later, run
 `docker compose exec api sh -c "alembic downgrade 0004 && alembic upgrade head"`.
+
+## Ingestion settings, alerts, recovery
+
+- **Per-source settings (UC-03):** datasets to load (parents are required: orders needs
+  customers), default mode and schedule. Sources page → *Configure ingestion*, or
+  `cli sources configure shop_csv --dataset customers --dataset orders --schedule-minutes 60`.
+  Pipelines and the scheduler use them when nothing else is given.
+- **Alerts (Notification Service):** failed loads, failed validations, failed builds,
+  stale data and interrupted runs are recorded in `meta.alerts`, then delivered:
+  `ALERT_CHANNEL=log` (default, a warning line in the log) or `webhook` (JSON POST to
+  `ALERT_WEBHOOK_URL`, e.g. a Slack-style hook). A failed delivery is kept with the reason.
+  One open stale-data alert per dataset until it is acknowledged (Monitoring page).
+- **Retry rebuilds:** a successful retry rebuilds the warehouse when every dataset of the
+  source is good again (Workflow C). Runs left `running` by a restart become retryable.
+- **Reprocess (Workflow D):** after fixing a rule, *Data quality → Reprocess* (or
+  `make reprocess`) re-validates runs that have quarantined records and rebuilds.
+
+## Web app and BI
+
+- **Web app** (`frontend/`, Next.js 16 + Tailwind + Recharts): Overview, Sales, Customers
+  (cohorts), Dataset explorer, Pipelines (run details + retry), Data quality, Sources,
+  Monitoring, Users & audit log, Account. Access token in memory only; refresh in an
+  httpOnly cookie; the backend enforces every role. Dev: `cd frontend && npm install && npm run dev -- -p 3001`.
+- **Metabase:** `make metabase` (set `MB_ADMIN_EMAIL` / `MB_ADMIN_PASSWORD`) connects
+  Metabase to the warehouse **as the read-only role** and creates the *CommerceLake · Sales*
+  and *CommerceLake · Customers* dashboards with date and segment filters. Idempotent.
+- **Benchmark:** `make benchmark` → [docs/benchmark.md](docs/benchmark.md).
 
 ## Tests
 
@@ -339,6 +382,28 @@ make test-unit    # only tests that need no database
 
 Database tests are skipped automatically if Postgres is not running.
 
+Browser tests (Playwright, against the running stack): `make demo-users && make e2e`.
+CI (`.github/workflows/ci.yml`): ruff + all pytest tests on a Postgres service, and
+lint + typecheck + build of the web app, on every pull request.
+
+## Known limitations
+
+- The SQL check refuses any `;` inside a query, even inside a text value.
+- Two browser tabs refreshing at the same moment can trip refresh-token reuse
+  detection and sign that login out (safe, but annoying).
+- Single Postgres for metadata and warehouse; DuckDB and MinIO from the suggested stack
+  are not used (Postgres + local files cover the MVP; see the spec's "local filesystem is
+  acceptable" note).
+- Browser tests need the full stack and are not part of CI.
+- Benchmarks are from one laptop ([docs/benchmark.md](docs/benchmark.md)).
+
+## Tool versions
+
+Python 3.12 · FastAPI 0.150 · SQLAlchemy 2.1 · Alembic 1.20 · Prefect 3.9 · dbt-core 1.12 /
+dbt-postgres 1.11 · PostgreSQL 16 · Metabase 0.56.9 · Next.js 16.4 · React 19.3 ·
+Tailwind 4.3 · Recharts 3.11 · Playwright 1.65 · Node 22 (Docker image). Exact Python pins:
+`pyproject.toml`; web: `frontend/package-lock.json`.
+
 ## Project layout
 
 ```
@@ -348,9 +413,14 @@ src/commercelake/
   connectors/  CSV and API connectors (one shared interface)
   validation/  rules (contracts per dataset) + the engine that applies them
   pipelines/   ingest, validate, transform (dbt), run (the whole pipeline) + Prefect flows
+  analytics/   sales + customer metrics (one definition for dashboards and exports)
+  bi/          Metabase provisioning
+  benchmark.py timing of load, build and dashboard queries
   mock_api/    the fake shop API
   generator/   creates the synthetic shop data
   cli.py       command line tool
+frontend/      Next.js web app (+ e2e/ Playwright tests)
+docs/          architecture, ERD, dictionary, metrics, API, demo, benchmark, screenshots
 migrations/    Alembic database migrations
 dbt/           dbt project: staging + warehouse models, macros, tests
 data/
