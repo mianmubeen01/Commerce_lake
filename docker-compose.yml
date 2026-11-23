@@ -75,6 +75,19 @@ services:
     ports:
       - "${MOCK_API_PORT:-8001}:8001"
 
+  # The web app (Next.js): dashboards, explorer, pipelines, quality, users.
+  # The browser talks to the API directly (CORS: FRONTEND_ORIGIN, cookies: same site).
+  web:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
+    image: commercelake-web
+    ports:
+      - "${WEB_PORT:-3001}:3001"
+    depends_on:
+      - api
+
   # Runs incremental loads on a timer. Off by default; start with: make schedule
   # (the source must already have a historical load, so checkpoints exist).
   scheduler:

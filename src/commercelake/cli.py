@@ -20,6 +20,7 @@
   alerts [--open] | check-freshness [--max-age-hours 24]
   recover-runs [--older-than-minutes 60]
   create-admin --email EMAIL --name NAME     (asks for the password)
+  demo-users                                 (local demos only)
   users
 
 The API (api/routers/) calls the same functions as this CLI.
@@ -385,6 +386,29 @@ def cmd_create_admin(args) -> int:
     return 0
 
 
+DEMO_PASSWORD = "Demo-Password-2026!"
+
+
+def cmd_demo_users(args) -> int:
+    """One user per role for local demos and browser tests. Refuses outside APP_ENV=local:
+    a known password must never exist on a real deployment."""
+    from commercelake.core.config import get_settings
+
+    if get_settings().app_env != "local":
+        print("Refused: demo users are only for APP_ENV=local", file=sys.stderr)
+        return 1
+    with Session(get_engine()) as session:
+        for role in ("admin", "operator", "viewer"):
+            email = f"demo.{role}@example.com"
+            if session.scalar(select(User).where(User.email == email)):
+                print(f"OK  {email} exists")
+                continue
+            create_user(session, email=email, full_name=f"Demo {role.title()}", role=role,
+                        password=DEMO_PASSWORD, must_change_password=False)
+            print(f"OK  {email} created ({role}), password {DEMO_PASSWORD}")
+    return 0
+
+
 def cmd_users(args) -> int:
     with Session(get_engine()) as session:
         _table([[u.id, u.email, u.full_name, u.role, u.is_active, u.must_change_password,
@@ -502,6 +526,9 @@ def build_parser() -> argparse.ArgumentParser:
     adm.add_argument("--email", required=True)
     adm.add_argument("--name", required=True)
     adm.set_defaults(func=cmd_create_admin)
+
+    sub.add_parser("demo-users", help="demo admin/operator/viewer (APP_ENV=local only)"
+                   ).set_defaults(func=cmd_demo_users)
 
     usr = sub.add_parser("users", help="list users and their roles")
     usr.set_defaults(func=cmd_users)

@@ -1,5 +1,5 @@
 # Short commands for daily work. Run "make help" to see them all.
-.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users alerts reprocess metabase
+.PHONY: help env up down reset logs ps health psql data migrate sources ingest incremental pipeline transform transforms dbt validate retry runs checkpoints freshness quality quarantine clock schedule test test-unit lint keys admin users web metabase alerts reprocess demo-users e2e demo-video ci
 
 help:           
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-8s %s\n", $$1, $$2}'
@@ -101,6 +101,9 @@ admin:
 users:
 	docker compose exec api python -m commercelake.cli users
 
+web:            ## the web app: http://localhost:3001
+	@echo "Web app: http://localhost:$${WEB_PORT:-3001}  (make demo-users for test logins)"
+
 metabase:       ## connect Metabase to the warehouse + create the dashboards
 	docker compose exec api python -m commercelake.bi.metabase
 
@@ -109,6 +112,19 @@ alerts:
 
 reprocess:      ## re-validate quarantined runs after a rule fix, then rebuild
 	docker compose exec api python -m commercelake.cli reprocess $(or $(SOURCE),shop_csv)
+
+demo-users:     ## demo.admin/operator/viewer@example.com, password Demo-Password-2026! (LOCAL ONLY)
+	docker compose exec -T api python -m commercelake.cli demo-users
+
+e2e:            ## browser tests (needs the stack + demo users)
+	cd frontend && npx playwright test --project=app
+
+demo-video:     ## record the demo walkthrough video into docs/demo/
+	cd frontend && npx playwright test --project=demo && \
+		cp test-results/demo-*/video.webm ../docs/demo/commercelake-demo.webm
+
+ci: lint test   ## what CI runs for the backend
+	cd frontend && npm run lint && npm run typecheck && npm run build
 
 test:            
 	pytest -q
